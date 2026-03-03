@@ -93,20 +93,17 @@ impl eframe::App for GitGraphApp {
                             }
 
                             let row_y = origin.y + i as f32 * row_height + OFFSET_Y;
-                            let row_rect = Rect::from_min_size(
-                                Pos2::new(table_x, row_y - row_height / 2.0),
-                                Vec2::new(
-                                    available_width - graph_width - 16.0,
-                                    row_height,
-                                ),
+                            let full_row_rect = Rect::from_min_size(
+                                Pos2::new(origin.x, row_y - row_height / 2.0),
+                                Vec2::new(available_width, row_height),
                             );
 
                             // Hover highlight
-                            if ui.rect_contains_pointer(row_rect) {
+                            if ui.rect_contains_pointer(full_row_rect) {
                                 painter.rect_filled(
-                                    row_rect,
+                                    full_row_rect,
                                     CornerRadius::ZERO,
-                                    Color32::from_rgba_premultiplied(255, 255, 255, 15),
+                                    Color32::from_rgba_premultiplied(128, 128, 128, 18),
                                 );
                             }
 
