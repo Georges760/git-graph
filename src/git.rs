@@ -21,10 +21,42 @@ pub struct RefInfo {
     pub is_head: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct BranchEntry {
+    pub name: String,
+    pub commit_hash: String,
+    pub is_local: bool,
+}
+
 pub struct RepoData {
     pub commits: Vec<CommitInfo>,
     pub refs: HashMap<String, RefInfo>,
     pub head_hash: Option<String>,
+}
+
+/// Collect branch entries from the refs map, sorted: local first (alphabetical), then remote (alphabetical).
+pub fn collect_branches(refs: &HashMap<String, RefInfo>) -> Vec<BranchEntry> {
+    let mut branches = Vec::new();
+    for (hash, ref_info) in refs {
+        for name in &ref_info.local_branches {
+            branches.push(BranchEntry {
+                name: name.clone(),
+                commit_hash: hash.clone(),
+                is_local: true,
+            });
+        }
+        for name in &ref_info.remote_branches {
+            branches.push(BranchEntry {
+                name: name.clone(),
+                commit_hash: hash.clone(),
+                is_local: false,
+            });
+        }
+    }
+    branches.sort_by(|a, b| {
+        b.is_local.cmp(&a.is_local).then_with(|| a.name.cmp(&b.name))
+    });
+    branches
 }
 
 pub fn extract(repo: &Repository) -> RepoData {

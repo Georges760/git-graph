@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
-use crate::git::{self, CommitDetails, CommitInfo, FileStatus, RefInfo};
+use crate::git::{self, BranchEntry, CommitDetails, CommitInfo, FileStatus, RefInfo};
 use crate::graph::{self, GRID_Y, Graph, OFFSET_Y};
 use crate::render::{self, Expansion};
 
@@ -21,22 +21,27 @@ pub struct GitGraphApp {
     repo_path: PathBuf,
     selected_index: Option<usize>,
     details_cache: HashMap<String, CommitDetails>,
+    all_commits: Vec<CommitInfo>,
+    all_branches: Vec<BranchEntry>,
+    show_remote_branches: bool,
+    selected_branch: String,
 }
 
 impl GitGraphApp {
     pub fn new(
-        commits: Vec<CommitInfo>,
+        all_commits: Vec<CommitInfo>,
         refs: HashMap<String, RefInfo>,
         head_hash: Option<String>,
-        graph: Graph,
+        all_branches: Vec<BranchEntry>,
         repo_path: PathBuf,
     ) -> Self {
+        let graph = Graph::build(&all_commits);
         let head_index = head_hash
             .as_ref()
-            .and_then(|hh| commits.iter().position(|c| &c.hash == hh));
+            .and_then(|hh| all_commits.iter().position(|c| &c.hash == hh));
 
         GitGraphApp {
-            commits,
+            commits: all_commits.clone(),
             refs,
             head_hash,
             graph,
@@ -44,6 +49,10 @@ impl GitGraphApp {
             repo_path,
             selected_index: None,
             details_cache: HashMap::new(),
+            all_commits,
+            all_branches,
+            show_remote_branches: true,
+            selected_branch: "All".to_string(),
         }
     }
 
@@ -85,6 +94,112 @@ impl GitGraphApp {
             _ => base,
         }
     }
+
+    /// Filter commits based on selected branch and remote visibility, then rebuild graph
+    fn apply_filter(&mut self) {
+        if self.selected_branch == "All" && self.show_remote_branches {
+            self.commits = self.all_commits.clone();
+        } else if self.selected_branch == "All" {
+            // "All" but remotes hidden: union of commits reachable from local branches only
+            self.commits = self.reachable_from_branches(true);
+        } else {
+            // Specific branch selected
+            let tip_hash = self
+                .all_branches
+                .iter()
+                .find(|b| b.name == self.selected_branch)
+                .map(|b| b.commit_hash.clone());
+
+            if let Some(tip) = tip_hash {
+                self.commits = self.reachable_commits(&tip);
+            } else {
+                self.commits = self.all_commits.clone();
+            }
+        }
+
+        self.graph = Graph::build(&self.commits);
+        self.head_index = self
+            .head_hash
+            .as_ref()
+            .and_then(|hh| self.commits.iter().position(|c| &c.hash == hh));
+        self.selected_index = None;
+    }
+
+    /// BFS from all branch tips (local only if `local_only` is true), returning the union of reachable commits
+    fn reachable_from_branches(&self, local_only: bool) -> Vec<CommitInfo> {
+        let hash_to_idx: HashMap<&str, usize> = self
+            .all_commits
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.hash.as_str(), i))
+            .collect();
+
+        let mut reachable = HashSet::new();
+        let mut queue = VecDeque::new();
+
+        for branch in &self.all_branches {
+            if local_only && !branch.is_local {
+                continue;
+            }
+            if let Some(&idx) = hash_to_idx.get(branch.commit_hash.as_str()) {
+                if reachable.insert(idx) {
+                    queue.push_back(idx);
+                }
+            }
+        }
+
+        while let Some(idx) = queue.pop_front() {
+            for parent_hash in &self.all_commits[idx].parent_hashes {
+                if let Some(&parent_idx) = hash_to_idx.get(parent_hash.as_str())
+                    && reachable.insert(parent_idx)
+                {
+                    queue.push_back(parent_idx);
+                }
+            }
+        }
+
+        self.all_commits
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| reachable.contains(i))
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
+    /// BFS from tip hash through parent_hashes, returning reachable commits in original topological order
+    fn reachable_commits(&self, tip_hash: &str) -> Vec<CommitInfo> {
+        let hash_to_idx: HashMap<&str, usize> = self
+            .all_commits
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.hash.as_str(), i))
+            .collect();
+
+        let mut reachable = HashSet::new();
+        let mut queue = VecDeque::new();
+
+        if let Some(&start_idx) = hash_to_idx.get(tip_hash) {
+            queue.push_back(start_idx);
+            reachable.insert(start_idx);
+        }
+
+        while let Some(idx) = queue.pop_front() {
+            for parent_hash in &self.all_commits[idx].parent_hashes {
+                if let Some(&parent_idx) = hash_to_idx.get(parent_hash.as_str())
+                    && reachable.insert(parent_idx)
+                {
+                    queue.push_back(parent_idx);
+                }
+            }
+        }
+
+        self.all_commits
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| reachable.contains(i))
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
 }
 
 impl eframe::App for GitGraphApp {
@@ -92,6 +207,64 @@ impl eframe::App for GitGraphApp {
         ctx.set_visuals(egui::Visuals::dark());
 
         let bg_color = Color32::from_rgb(0x1e, 0x1e, 0x1e);
+
+        // Top bar with branch filtering controls
+        let mut filter_changed = false;
+        egui::TopBottomPanel::top("top_bar")
+            .frame(egui::Frame::new().fill(bg_color).inner_margin(6.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let prev_show_remote = self.show_remote_branches;
+                    ui.checkbox(&mut self.show_remote_branches, "Show Remote Branches");
+
+                    if self.show_remote_branches != prev_show_remote {
+                        // If hiding remotes and the current selection is a remote branch, reset to "All"
+                        if !self.show_remote_branches {
+                            let is_remote = self
+                                .all_branches
+                                .iter()
+                                .any(|b| b.name == self.selected_branch && !b.is_local);
+                            if is_remote {
+                                self.selected_branch = "All".to_string();
+                            }
+                        }
+                        filter_changed = true;
+                    }
+
+                    ui.add_space(16.0);
+                    ui.label("Branch:");
+
+                    let prev_branch = self.selected_branch.clone();
+                    egui::ComboBox::from_id_salt("branch_selector")
+                        .selected_text(&self.selected_branch)
+                        .width(250.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.selected_branch,
+                                "All".to_string(),
+                                "All",
+                            );
+                            for branch in &self.all_branches {
+                                if !branch.is_local && !self.show_remote_branches {
+                                    continue;
+                                }
+                                ui.selectable_value(
+                                    &mut self.selected_branch,
+                                    branch.name.clone(),
+                                    &branch.name,
+                                );
+                            }
+                        });
+
+                    if self.selected_branch != prev_branch {
+                        filter_changed = true;
+                    }
+                });
+            });
+
+        if filter_changed {
+            self.apply_filter();
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(bg_color))
@@ -218,15 +391,17 @@ impl eframe::App for GitGraphApp {
                                         true,
                                     );
                                 }
-                                for branch_name in &ref_info.remote_branches {
-                                    cursor_x = draw_label(
-                                        &painter,
-                                        cursor_x,
-                                        row_y,
-                                        branch_name,
-                                        Color32::from_rgb(0x60, 0x60, 0x90),
-                                        false,
-                                    );
+                                if self.show_remote_branches {
+                                    for branch_name in &ref_info.remote_branches {
+                                        cursor_x = draw_label(
+                                            &painter,
+                                            cursor_x,
+                                            row_y,
+                                            branch_name,
+                                            Color32::from_rgb(0x60, 0x60, 0x90),
+                                            false,
+                                        );
+                                    }
                                 }
                                 for tag_name in &ref_info.tags {
                                     cursor_x = draw_label(

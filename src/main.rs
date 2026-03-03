@@ -30,7 +30,7 @@ fn main() {
         .to_path_buf();
 
     let data = git::extract(&repo);
-    let graph = graph::Graph::build(&data.commits);
+    let all_branches = git::collect_branches(&data.refs);
 
     let window_title = format!("Git Graph - {}", repo_name);
 
@@ -49,7 +49,7 @@ fn main() {
                 data.commits,
                 data.refs,
                 data.head_hash,
-                graph,
+                all_branches,
                 workdir,
             )))
         }),
