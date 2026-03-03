@@ -73,6 +73,7 @@ impl eframe::App for GitGraphApp {
                         render::draw_graph(
                             &graph_painter,
                             &self.graph,
+                            origin,
                             scroll_offset,
                             visible_height,
                             self.head_index,

@@ -7,11 +7,11 @@ const LINE_WIDTH: f32 = 2.0;
 const SHADOW_WIDTH: f32 = 6.0;
 const HEAD_STROKE_WIDTH: f32 = 2.0;
 
-/// Convert grid coordinates to pixel coordinates
-fn grid_to_pixel(x: usize, y: usize) -> Pos2 {
+/// Convert grid coordinates to pixel coordinates relative to content origin
+fn grid_to_pixel(x: usize, y: usize, origin: Pos2) -> Pos2 {
     Pos2::new(
-        x as f32 * GRID_X + OFFSET_X,
-        y as f32 * GRID_Y + OFFSET_Y,
+        origin.x + x as f32 * GRID_X + OFFSET_X,
+        origin.y + y as f32 * GRID_Y + OFFSET_Y,
     )
 }
 
@@ -44,6 +44,7 @@ fn simplify_lines(lines: &[Line]) -> Vec<Line> {
 pub fn draw_graph(
     painter: &Painter,
     graph: &Graph,
+    origin: Pos2,
     scroll_offset: f32,
     visible_height: f32,
     head_index: Option<usize>,
@@ -54,13 +55,13 @@ pub fn draw_graph(
 
     // Draw shadow lines first (behind everything)
     for branch in &graph.branches {
-        draw_branch_lines(painter, branch, bg_color, SHADOW_WIDTH, min_row, max_row, true);
+        draw_branch_lines(painter, branch, bg_color, SHADOW_WIDTH, min_row, max_row, true, origin);
     }
 
     // Draw colored branch lines
     for branch in &graph.branches {
         let color = graph::color_for_index(branch.colour);
-        draw_branch_lines(painter, branch, color, LINE_WIDTH, min_row, max_row, false);
+        draw_branch_lines(painter, branch, color, LINE_WIDTH, min_row, max_row, false, origin);
     }
 
     // Draw commit circles on top
@@ -68,7 +69,7 @@ pub fn draw_graph(
         if i < min_row || i > max_row {
             continue;
         }
-        let center = grid_to_pixel(col, i);
+        let center = grid_to_pixel(col, i, origin);
         let color = graph::color_for_index(graph.vertex_colours[i]);
         let is_head = head_index == Some(i);
 
@@ -90,6 +91,7 @@ fn draw_branch_lines(
     min_row: usize,
     max_row: usize,
     is_shadow: bool,
+    origin: Pos2,
 ) {
     let simplified = simplify_lines(&branch.lines);
 
@@ -101,8 +103,8 @@ fn draw_branch_lines(
             continue;
         }
 
-        let p1 = grid_to_pixel(line.p1.x, line.p1.y);
-        let p2 = grid_to_pixel(line.p2.x, line.p2.y);
+        let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin);
+        let p2 = grid_to_pixel(line.p2.x, line.p2.y, origin);
 
         if line.p1.x == line.p2.x {
             // Straight vertical line
