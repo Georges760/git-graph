@@ -1,0 +1,55 @@
+mod app;
+mod git;
+mod graph;
+mod render;
+
+use eframe::egui;
+use std::path::PathBuf;
+
+fn main() {
+    let repo_path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("Failed to get current directory"));
+
+    let repo = git2::Repository::discover(&repo_path)
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to open git repository at {}: {}", repo_path.display(), e);
+            std::process::exit(1);
+        });
+
+    let repo_name = repo
+        .workdir()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("Git Graph");
+
+    let data = git::extract(&repo);
+    let graph = graph::Graph::build(&data.commits);
+
+    let window_title = format!("Git Graph - {}", repo_name);
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1200.0, 700.0])
+            .with_title(&window_title),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        &window_title,
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(app::GitGraphApp::new(
+                data.commits,
+                data.refs,
+                data.head_hash,
+                graph,
+            )))
+        }),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Failed to run application: {}", e);
+        std::process::exit(1);
+    });
+}
