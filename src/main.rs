@@ -24,6 +24,11 @@ fn main() {
         .and_then(|n| n.to_str())
         .unwrap_or("Git Graph");
 
+    let workdir = repo
+        .workdir()
+        .unwrap_or_else(|| repo.path())
+        .to_path_buf();
+
     let data = git::extract(&repo);
     let graph = graph::Graph::build(&data.commits);
 
@@ -45,6 +50,7 @@ fn main() {
                 data.refs,
                 data.head_hash,
                 graph,
+                workdir,
             )))
         }),
     )

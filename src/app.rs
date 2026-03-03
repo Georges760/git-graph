@@ -1,11 +1,16 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
-use crate::git::{CommitInfo, RefInfo};
-use crate::graph::{self, Graph, GRID_Y, OFFSET_Y};
-use crate::render;
+use crate::git::{self, CommitDetails, CommitInfo, FileStatus, RefInfo};
+use crate::graph::{self, GRID_Y, Graph, OFFSET_Y};
+use crate::render::{self, Expansion};
+
+const DETAIL_LINE_HEIGHT: f32 = 18.0;
+const DETAIL_PADDING: f32 = 12.0;
+const DETAIL_FONT_SIZE: f32 = 11.0;
 
 pub struct GitGraphApp {
     commits: Vec<CommitInfo>,
@@ -13,6 +18,9 @@ pub struct GitGraphApp {
     head_hash: Option<String>,
     graph: Graph,
     head_index: Option<usize>,
+    repo_path: PathBuf,
+    selected_index: Option<usize>,
+    details_cache: HashMap<String, CommitDetails>,
 }
 
 impl GitGraphApp {
@@ -21,10 +29,11 @@ impl GitGraphApp {
         refs: HashMap<String, RefInfo>,
         head_hash: Option<String>,
         graph: Graph,
+        repo_path: PathBuf,
     ) -> Self {
-        let head_index = head_hash.as_ref().and_then(|hh| {
-            commits.iter().position(|c| &c.hash == hh)
-        });
+        let head_index = head_hash
+            .as_ref()
+            .and_then(|hh| commits.iter().position(|c| &c.hash == hh));
 
         GitGraphApp {
             commits,
@@ -32,6 +41,48 @@ impl GitGraphApp {
             head_hash,
             graph,
             head_index,
+            repo_path,
+            selected_index: None,
+            details_cache: HashMap::new(),
+        }
+    }
+
+    /// Compute detail panel height for a given commit
+    fn detail_panel_height(&self, commit: &CommitInfo, details: &CommitDetails) -> f32 {
+        // Header lines: Commit, Parent(s), Author, Date = 4
+        let mut line_count: usize = 4;
+
+        // Body lines
+        if !details.body.is_empty() {
+            line_count += 1; // blank separator
+            line_count += details.body.lines().count();
+        }
+
+        // File changes header + separator + files
+        if !details.file_changes.is_empty() {
+            line_count += 2; // blank + separator line
+            line_count += details.file_changes.len();
+        }
+
+        let _ = commit; // used for parent_hashes above via `commit` in caller
+        DETAIL_PADDING * 2.0 + line_count as f32 * DETAIL_LINE_HEIGHT
+    }
+
+    /// Compute the expansion state based on current selection
+    fn expansion(&self) -> Expansion {
+        let idx = self.selected_index?;
+        let commit = &self.commits[idx];
+        let details = self.details_cache.get(&commit.hash)?;
+        let height = self.detail_panel_height(commit, details);
+        Some((idx, height))
+    }
+
+    /// Get pixel Y for a commit row, accounting for expansion
+    fn row_y(&self, i: usize, origin_y: f32, expansion: Expansion) -> f32 {
+        let base = origin_y + i as f32 * GRID_Y + OFFSET_Y;
+        match expansion {
+            Some((exp_row, exp_h)) if i > exp_row => base + exp_h,
+            _ => base,
         }
     }
 }
@@ -46,7 +97,8 @@ impl eframe::App for GitGraphApp {
             .frame(egui::Frame::new().fill(bg_color))
             .show(ctx, |ui| {
                 let graph_width = render::graph_pixel_width(&self.graph).max(80.0);
-                let total_height = render::graph_pixel_height(self.commits.len());
+                let expansion = self.expansion();
+                let total_height = render::graph_pixel_height(self.commits.len(), expansion);
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -55,7 +107,7 @@ impl eframe::App for GitGraphApp {
 
                         let (response, painter) = ui.allocate_painter(
                             Vec2::new(available_width, total_height),
-                            egui::Sense::hover(),
+                            egui::Sense::click() | egui::Sense::hover(),
                         );
 
                         let clip_rect = painter.clip_rect();
@@ -78,32 +130,77 @@ impl eframe::App for GitGraphApp {
                             visible_height,
                             self.head_index,
                             bg_color,
+                            expansion,
                         );
 
+                        // Handle click: determine which row was clicked
+                        if response.clicked()
+                            && let Some(pos) = response.interact_pointer_pos()
+                        {
+                            let rel_y = pos.y - origin.y;
+                            // Find which row was clicked, accounting for expansion gap
+                            let clicked_row = if let Some((exp_row, exp_h)) = expansion {
+                                let exp_y_start = exp_row as f32 * GRID_Y + OFFSET_Y + GRID_Y / 2.0;
+                                let exp_y_end = exp_y_start + exp_h;
+                                if rel_y > exp_y_end {
+                                    ((rel_y - exp_h - OFFSET_Y + GRID_Y / 2.0) / GRID_Y) as usize
+                                } else if rel_y > exp_y_start {
+                                    exp_row
+                                } else {
+                                    ((rel_y - OFFSET_Y + GRID_Y / 2.0) / GRID_Y) as usize
+                                }
+                            } else {
+                                ((rel_y - OFFSET_Y + GRID_Y / 2.0) / GRID_Y) as usize
+                            };
+
+                            if clicked_row < self.commits.len() {
+                                if self.selected_index == Some(clicked_row) {
+                                    self.selected_index = None;
+                                } else {
+                                    let hash = self.commits[clicked_row].hash.clone();
+                                    if !self.details_cache.contains_key(&hash)
+                                        && let Some(details) =
+                                            git::fetch_commit_details(&self.repo_path, &hash)
+                                    {
+                                        self.details_cache.insert(hash, details);
+                                    }
+                                    self.selected_index = Some(clicked_row);
+                                }
+                            }
+                        }
+
+                        // Recompute expansion after potential click change
+                        let expansion = self.expansion();
+
                         let table_x = origin.x + graph_width + 8.0;
-                        let row_height = GRID_Y;
 
                         let min_row = (scroll_offset / GRID_Y) as usize;
-                        let max_row =
-                            ((scroll_offset + visible_height) / GRID_Y) as usize + 2;
+                        let max_row = ((scroll_offset + visible_height) / GRID_Y) as usize + 2;
 
                         for (i, commit) in self.commits.iter().enumerate() {
-                            if i < min_row.saturating_sub(1) || i > max_row {
+                            if i < min_row.saturating_sub(1) || i > max_row + 1 {
                                 continue;
                             }
 
-                            let row_y = origin.y + i as f32 * row_height + OFFSET_Y;
+                            let row_y = self.row_y(i, origin.y, expansion);
                             let full_row_rect = Rect::from_min_size(
-                                Pos2::new(origin.x, row_y - row_height / 2.0),
-                                Vec2::new(available_width, row_height),
+                                Pos2::new(origin.x, row_y - GRID_Y / 2.0),
+                                Vec2::new(available_width, GRID_Y),
                             );
 
-                            // Hover highlight
-                            if ui.rect_contains_pointer(full_row_rect) {
+                            // Selected row highlight
+                            if self.selected_index == Some(i) {
                                 painter.rect_filled(
                                     full_row_rect,
                                     CornerRadius::ZERO,
-                                    Color32::from_rgba_premultiplied(128, 128, 128, 18),
+                                    Color32::from_rgba_premultiplied(28, 28, 28, 12),
+                                );
+                            } else if ui.rect_contains_pointer(full_row_rect) {
+                                // Hover highlight
+                                painter.rect_filled(
+                                    full_row_rect,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_premultiplied(28, 28, 28, 18),
                                 );
                             }
 
@@ -144,12 +241,11 @@ impl eframe::App for GitGraphApp {
                             }
 
                             // Commit message
-                            let msg_color =
-                                if self.head_hash.as_ref() == Some(&commit.hash) {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(0xcc, 0xcc, 0xcc)
-                                };
+                            let msg_color = if self.head_hash.as_ref() == Some(&commit.hash) {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(0xcc, 0xcc, 0xcc)
+                            };
                             painter.text(
                                 Pos2::new(cursor_x, row_y),
                                 egui::Align2::LEFT_CENTER,
@@ -188,10 +284,198 @@ impl eframe::App for GitGraphApp {
                                 FontId::monospace(11.0),
                                 Color32::from_rgb(0x66, 0x66, 0x66),
                             );
+
+                            // Draw detail panel below selected row
+                            if self.selected_index == Some(i)
+                                && let Some(details) = self.details_cache.get(&commit.hash)
+                            {
+                                let panel_h = self.detail_panel_height(commit, details);
+                                let panel_top = row_y + GRID_Y / 2.0;
+                                let panel_rect = Rect::from_min_size(
+                                    Pos2::new(origin.x, panel_top),
+                                    Vec2::new(available_width, panel_h),
+                                );
+
+                                // Panel background
+                                painter.rect_filled(
+                                    panel_rect,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_premultiplied(28, 28, 28, 15),
+                                );
+
+                                let font = FontId::monospace(DETAIL_FONT_SIZE);
+                                let label_color = Color32::from_rgb(0x88, 0x88, 0x88);
+                                let value_color = Color32::from_rgb(0xcc, 0xcc, 0xcc);
+                                let detail_x = origin.x + graph_width + 16.0;
+                                let mut dy = panel_top + DETAIL_PADDING;
+
+                                // Commit hash
+                                draw_detail_line(
+                                    &painter,
+                                    detail_x,
+                                    dy,
+                                    "Commit:",
+                                    &commit.hash,
+                                    label_color,
+                                    value_color,
+                                    &font,
+                                );
+                                dy += DETAIL_LINE_HEIGHT;
+
+                                // Parent(s)
+                                let parents = commit.parent_hashes.join(", ");
+                                draw_detail_line(
+                                    &painter,
+                                    detail_x,
+                                    dy,
+                                    "Parent:",
+                                    &parents,
+                                    label_color,
+                                    value_color,
+                                    &font,
+                                );
+                                dy += DETAIL_LINE_HEIGHT;
+
+                                // Author
+                                let author_str = format!("{} <{}>", commit.author, commit.email);
+                                draw_detail_line(
+                                    &painter,
+                                    detail_x,
+                                    dy,
+                                    "Author:",
+                                    &author_str,
+                                    label_color,
+                                    value_color,
+                                    &font,
+                                );
+                                dy += DETAIL_LINE_HEIGHT;
+
+                                // Date
+                                let date_str = format_timestamp(commit.timestamp);
+                                draw_detail_line(
+                                    &painter,
+                                    detail_x,
+                                    dy,
+                                    "Date:",
+                                    &date_str,
+                                    label_color,
+                                    value_color,
+                                    &font,
+                                );
+                                dy += DETAIL_LINE_HEIGHT;
+
+                                // Body
+                                if !details.body.is_empty() {
+                                    dy += DETAIL_LINE_HEIGHT; // blank separator
+                                    for line in details.body.lines() {
+                                        painter.text(
+                                            Pos2::new(detail_x, dy),
+                                            egui::Align2::LEFT_TOP,
+                                            line,
+                                            font.clone(),
+                                            value_color,
+                                        );
+                                        dy += DETAIL_LINE_HEIGHT;
+                                    }
+                                }
+
+                                // File changes
+                                if !details.file_changes.is_empty() {
+                                    dy += DETAIL_LINE_HEIGHT; // blank separator
+
+                                    // Separator line
+                                    painter.line_segment(
+                                        [Pos2::new(detail_x, dy), Pos2::new(detail_x + 400.0, dy)],
+                                        Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x44)),
+                                    );
+                                    dy += DETAIL_LINE_HEIGHT;
+
+                                    for fc in &details.file_changes {
+                                        let (badge, badge_color) = match fc.status {
+                                            FileStatus::Added => {
+                                                ("A", Color32::from_rgb(0x00, 0xd9, 0x0a))
+                                            }
+                                            FileStatus::Modified => {
+                                                ("M", Color32::from_rgb(0xd9, 0x85, 0x00))
+                                            }
+                                            FileStatus::Deleted => {
+                                                ("D", Color32::from_rgb(0xff, 0x00, 0x00))
+                                            }
+                                            FileStatus::Renamed => {
+                                                ("R", Color32::from_rgb(0x00, 0x85, 0xd9))
+                                            }
+                                        };
+
+                                        // Status badge
+                                        painter.text(
+                                            Pos2::new(detail_x, dy),
+                                            egui::Align2::LEFT_TOP,
+                                            badge,
+                                            font.clone(),
+                                            badge_color,
+                                        );
+
+                                        // File path
+                                        let path_str = if fc.status == FileStatus::Renamed {
+                                            format!("{} → {}", fc.old_path, fc.new_path)
+                                        } else {
+                                            fc.new_path.clone()
+                                        };
+                                        painter.text(
+                                            Pos2::new(detail_x + 16.0, dy),
+                                            egui::Align2::LEFT_TOP,
+                                            &path_str,
+                                            font.clone(),
+                                            value_color,
+                                        );
+
+                                        // +N -N stats
+                                        if fc.additions > 0 || fc.deletions > 0 {
+                                            let stats =
+                                                format!("+{} -{}", fc.additions, fc.deletions);
+                                            painter.text(
+                                                Pos2::new(detail_x + 450.0, dy),
+                                                egui::Align2::LEFT_TOP,
+                                                &stats,
+                                                font.clone(),
+                                                Color32::from_rgb(0x88, 0x88, 0x88),
+                                            );
+                                        }
+
+                                        dy += DETAIL_LINE_HEIGHT;
+                                    }
+                                }
+                            }
                         }
                     });
             });
     }
+}
+
+fn draw_detail_line(
+    painter: &egui::Painter,
+    x: f32,
+    y: f32,
+    label: &str,
+    value: &str,
+    label_color: Color32,
+    value_color: Color32,
+    font: &FontId,
+) {
+    painter.text(
+        Pos2::new(x, y),
+        egui::Align2::LEFT_TOP,
+        label,
+        font.clone(),
+        label_color,
+    );
+    painter.text(
+        Pos2::new(x + 60.0, y),
+        egui::Align2::LEFT_TOP,
+        value,
+        font.clone(),
+        value_color,
+    );
 }
 
 fn label_color_for_commit(commit_idx: usize, graph: &Graph) -> Color32 {

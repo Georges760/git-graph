@@ -1,5 +1,6 @@
 use git2::{Oid, Repository, Sort};
 use std::collections::HashMap;
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct CommitInfo {
@@ -147,6 +148,96 @@ pub fn extract(repo: &Repository) -> RepoData {
         refs,
         head_hash,
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileChange {
+    pub old_path: String,
+    pub new_path: String,
+    pub status: FileStatus,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitDetails {
+    pub body: String,
+    pub file_changes: Vec<FileChange>,
+}
+
+pub fn fetch_commit_details(repo_path: &Path, hash: &str) -> Option<CommitDetails> {
+    let repo = Repository::open(repo_path).ok()?;
+    let oid = Oid::from_str(hash).ok()?;
+    let commit = repo.find_commit(oid).ok()?;
+
+    let body = commit.body().unwrap_or("").to_string();
+
+    let commit_tree = commit.tree().ok()?;
+    let parent_tree = if commit.parent_count() > 0 {
+        commit.parent(0).ok().and_then(|p| p.tree().ok())
+    } else {
+        None
+    };
+
+    let mut diff = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), None)
+        .ok()?;
+
+    // Enable rename detection
+    diff.find_similar(None).ok();
+
+    let mut file_changes = Vec::new();
+    let num_deltas = diff.deltas().len();
+
+    for idx in 0..num_deltas {
+        let delta = diff.get_delta(idx)?;
+        let status = match delta.status() {
+            git2::Delta::Added => FileStatus::Added,
+            git2::Delta::Deleted => FileStatus::Deleted,
+            git2::Delta::Renamed => FileStatus::Renamed,
+            _ => FileStatus::Modified,
+        };
+
+        let old_path = delta
+            .old_file()
+            .path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let new_path = delta
+            .new_file()
+            .path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let (additions, deletions) =
+            if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, idx) {
+                let (_, adds, dels) = patch.line_stats().unwrap_or((0, 0, 0));
+                (adds, dels)
+            } else {
+                (0, 0)
+            };
+
+        file_changes.push(FileChange {
+            old_path,
+            new_path,
+            status,
+            additions,
+            deletions,
+        });
+    }
+
+    Some(CommitDetails {
+        body,
+        file_changes,
+    })
 }
 
 fn resolve_tag_target(_repo: &Repository, reference: &git2::Reference) -> Option<Oid> {

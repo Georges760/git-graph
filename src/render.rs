@@ -7,11 +7,18 @@ const LINE_WIDTH: f32 = 2.0;
 const SHADOW_WIDTH: f32 = 6.0;
 const HEAD_STROKE_WIDTH: f32 = 2.0;
 
-/// Convert grid coordinates to pixel coordinates relative to content origin
-fn grid_to_pixel(x: usize, y: usize, origin: Pos2) -> Pos2 {
+/// Expansion state: (expanded row index, panel height in pixels)
+pub type Expansion = Option<(usize, f32)>;
+
+/// Convert grid coordinates to pixel coordinates, accounting for expansion
+fn grid_to_pixel(x: usize, y: usize, origin: Pos2, expansion: Expansion) -> Pos2 {
+    let expand_offset = match expansion {
+        Some((exp_row, exp_h)) if y > exp_row => exp_h,
+        _ => 0.0,
+    };
     Pos2::new(
         origin.x + x as f32 * GRID_X + OFFSET_X,
-        origin.y + y as f32 * GRID_Y + OFFSET_Y,
+        origin.y + y as f32 * GRID_Y + OFFSET_Y + expand_offset,
     )
 }
 
@@ -49,19 +56,20 @@ pub fn draw_graph(
     visible_height: f32,
     head_index: Option<usize>,
     bg_color: Color32,
+    expansion: Expansion,
 ) {
     let min_row = ((scroll_offset / GRID_Y) as usize).saturating_sub(2);
     let max_row = ((scroll_offset + visible_height) / GRID_Y) as usize + 2;
 
     // Draw shadow lines first (behind everything)
     for branch in &graph.branches {
-        draw_branch_lines(painter, branch, bg_color, SHADOW_WIDTH, min_row, max_row, true, origin);
+        draw_branch_lines(painter, branch, bg_color, SHADOW_WIDTH, min_row, max_row, true, origin, expansion);
     }
 
     // Draw colored branch lines
     for branch in &graph.branches {
         let color = graph::color_for_index(branch.colour);
-        draw_branch_lines(painter, branch, color, LINE_WIDTH, min_row, max_row, false, origin);
+        draw_branch_lines(painter, branch, color, LINE_WIDTH, min_row, max_row, false, origin, expansion);
     }
 
     // Draw commit circles on top
@@ -69,7 +77,7 @@ pub fn draw_graph(
         if i < min_row || i > max_row {
             continue;
         }
-        let center = grid_to_pixel(col, i, origin);
+        let center = grid_to_pixel(col, i, origin, expansion);
         let color = graph::color_for_index(graph.vertex_colours[i]);
         let is_head = head_index == Some(i);
 
@@ -92,6 +100,7 @@ fn draw_branch_lines(
     max_row: usize,
     is_shadow: bool,
     origin: Pos2,
+    expansion: Expansion,
 ) {
     let simplified = simplify_lines(&branch.lines);
 
@@ -103,8 +112,41 @@ fn draw_branch_lines(
             continue;
         }
 
-        let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin);
-        let p2 = grid_to_pixel(line.p2.x, line.p2.y, origin);
+        if let Some((exp_row, exp_h)) = expansion {
+            // Line crosses the expansion gap
+            if line.p1.y <= exp_row && line.p2.y > exp_row {
+                if line.p1.x == line.p2.x {
+                    // Vertical line: stretch through expansion
+                    let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin, None);
+                    let p2 = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
+                    painter.line_segment([p1, p2], Stroke::new(width, color));
+                } else {
+                    // Diagonal/curved line crossing expansion: split into transition + vertical extension
+                    if line.locked_first {
+                        // Transition happens at top (locked to p1), then vertical stretch
+                        let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin, None);
+                        let p_mid = grid_to_pixel(line.p2.x, line.p2.y, origin, None);
+                        draw_bezier_transition(painter, p1, p_mid, line.locked_first, color, width, is_shadow);
+                        // Vertical extension through the gap
+                        let p_ext = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
+                        painter.line_segment([p_mid, p_ext], Stroke::new(width, color));
+                    } else {
+                        // Vertical stretch first, then transition at bottom
+                        let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin, None);
+                        let p_mid = grid_to_pixel(line.p1.x, line.p1.y, origin, Some((exp_row, exp_h)));
+                        painter.line_segment([p1, p_mid], Stroke::new(width, color));
+                        // Transition after the gap
+                        let p2 = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
+                        draw_bezier_transition(painter, p_mid, p2, line.locked_first, color, width, is_shadow);
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Normal case (no crossing)
+        let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin, expansion);
+        let p2 = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
 
         if line.p1.x == line.p2.x {
             // Straight vertical line
@@ -179,6 +221,7 @@ pub fn graph_pixel_width(graph: &Graph) -> f32 {
 }
 
 /// Calculate the total pixel height needed for the graph
-pub fn graph_pixel_height(num_commits: usize) -> f32 {
-    num_commits as f32 * GRID_Y + OFFSET_Y * 2.0
+pub fn graph_pixel_height(num_commits: usize, expansion: Expansion) -> f32 {
+    let expand_h = expansion.map(|(_, h)| h).unwrap_or(0.0);
+    num_commits as f32 * GRID_Y + OFFSET_Y * 2.0 + expand_h
 }
