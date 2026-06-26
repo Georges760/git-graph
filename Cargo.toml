@@ -7,3 +7,6 @@ edition = "2024"
 eframe = "0.31"
 git2 = { version = "0.20", features = ["vendored-openssl"] }
 chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }

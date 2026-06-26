@@ -1,8 +1,10 @@
-use eframe::egui::{Color32, Painter, Pos2, Stroke, epaint};
+use eframe::egui::{Color32, Painter, Pos2, Rect, Stroke, TextureId, Vec2, epaint};
 
-use crate::graph::{self, Branch, Graph, Line, CURVE_D, GRID_X, GRID_Y, OFFSET_X, OFFSET_Y};
+use crate::graph::{self, Branch, CURVE_D, GRID_X, GRID_Y, Graph, Line, OFFSET_X, OFFSET_Y};
 
 const COMMIT_RADIUS: f32 = 4.0;
+const AVATAR_NODE_RADIUS: f32 = 8.0;
+const AVATAR_BORDER_WIDTH: f32 = 1.5;
 const LINE_WIDTH: f32 = 2.0;
 const SHADOW_WIDTH: f32 = 6.0;
 const HEAD_STROKE_WIDTH: f32 = 2.0;
@@ -57,19 +59,32 @@ pub fn draw_graph(
     head_index: Option<usize>,
     bg_color: Color32,
     expansion: Expansion,
+    avatar_textures: &[Option<TextureId>],
 ) {
     let min_row = ((scroll_offset / GRID_Y) as usize).saturating_sub(2);
     let max_row = ((scroll_offset + visible_height) / GRID_Y) as usize + 2;
 
     // Draw shadow lines first (behind everything)
     for branch in &graph.branches {
-        draw_branch_lines(painter, branch, bg_color, SHADOW_WIDTH, min_row, max_row, true, origin, expansion);
+        draw_branch_lines(
+            painter,
+            branch,
+            bg_color,
+            SHADOW_WIDTH,
+            min_row,
+            max_row,
+            true,
+            origin,
+            expansion,
+        );
     }
 
     // Draw colored branch lines
     for branch in &graph.branches {
         let color = graph::color_for_index(branch.colour);
-        draw_branch_lines(painter, branch, color, LINE_WIDTH, min_row, max_row, false, origin, expansion);
+        draw_branch_lines(
+            painter, branch, color, LINE_WIDTH, min_row, max_row, false, origin, expansion,
+        );
     }
 
     // Draw commit circles on top
@@ -81,7 +96,9 @@ pub fn draw_graph(
         let color = graph::color_for_index(graph.vertex_colours[i]);
         let is_head = head_index == Some(i);
 
-        if is_head {
+        if let Some(texture_id) = avatar_textures.get(i).copied().flatten() {
+            draw_avatar_node(painter, center, texture_id, color, bg_color, is_head);
+        } else if is_head {
             // Hollow circle for HEAD
             painter.circle_stroke(center, COMMIT_RADIUS, Stroke::new(HEAD_STROKE_WIDTH, color));
         } else {
@@ -89,6 +106,27 @@ pub fn draw_graph(
             painter.circle_filled(center, COMMIT_RADIUS, color);
         }
     }
+}
+
+fn draw_avatar_node(
+    painter: &Painter,
+    center: Pos2,
+    texture_id: TextureId,
+    color: Color32,
+    bg_color: Color32,
+    is_head: bool,
+) {
+    let rect = Rect::from_center_size(center, Vec2::splat(AVATAR_NODE_RADIUS * 2.0));
+    let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+    let stroke_width = if is_head {
+        HEAD_STROKE_WIDTH
+    } else {
+        AVATAR_BORDER_WIDTH
+    };
+
+    painter.circle_filled(center, AVATAR_NODE_RADIUS, bg_color);
+    painter.image(texture_id, rect, uv, Color32::WHITE);
+    painter.circle_stroke(center, AVATAR_NODE_RADIUS, Stroke::new(stroke_width, color));
 }
 
 fn draw_branch_lines(
@@ -126,18 +164,35 @@ fn draw_branch_lines(
                         // Transition happens at top (locked to p1), then vertical stretch
                         let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin, None);
                         let p_mid = grid_to_pixel(line.p2.x, line.p2.y, origin, None);
-                        draw_bezier_transition(painter, p1, p_mid, line.locked_first, color, width, is_shadow);
+                        draw_bezier_transition(
+                            painter,
+                            p1,
+                            p_mid,
+                            line.locked_first,
+                            color,
+                            width,
+                            is_shadow,
+                        );
                         // Vertical extension through the gap
                         let p_ext = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
                         painter.line_segment([p_mid, p_ext], Stroke::new(width, color));
                     } else {
                         // Vertical stretch first, then transition at bottom
                         let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin, None);
-                        let p_mid = grid_to_pixel(line.p1.x, line.p1.y, origin, Some((exp_row, exp_h)));
+                        let p_mid =
+                            grid_to_pixel(line.p1.x, line.p1.y, origin, Some((exp_row, exp_h)));
                         painter.line_segment([p1, p_mid], Stroke::new(width, color));
                         // Transition after the gap
                         let p2 = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
-                        draw_bezier_transition(painter, p_mid, p2, line.locked_first, color, width, is_shadow);
+                        draw_bezier_transition(
+                            painter,
+                            p_mid,
+                            p2,
+                            line.locked_first,
+                            color,
+                            width,
+                            is_shadow,
+                        );
                     }
                 }
                 continue;
@@ -191,13 +246,7 @@ fn draw_bezier_transition(
 }
 
 /// Tessellate a cubic Bezier curve into line segments
-fn tessellate_cubic_bezier(
-    p0: Pos2,
-    p1: Pos2,
-    p2: Pos2,
-    p3: Pos2,
-    segments: usize,
-) -> Vec<Pos2> {
+fn tessellate_cubic_bezier(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, segments: usize) -> Vec<Pos2> {
     let mut points = Vec::with_capacity(segments + 1);
     for i in 0..=segments {
         let t = i as f32 / segments as f32;

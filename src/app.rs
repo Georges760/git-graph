@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
+use crate::avatar::{AvatarLoader, AvatarResult};
 use crate::git::{self, BranchEntry, CommitDetails, CommitInfo, FileStatus, RefInfo};
 use crate::graph::{self, GRID_Y, Graph, OFFSET_Y};
 use crate::render::{self, Expansion};
@@ -25,6 +26,22 @@ pub struct GitGraphApp {
     all_branches: Vec<BranchEntry>,
     show_remote_branches: bool,
     selected_branch: String,
+    avatar_loader: AvatarLoader,
+    avatar_textures: HashMap<String, AvatarTexture>,
+}
+
+enum AvatarTexture {
+    Ready(egui::TextureHandle),
+    Missing,
+}
+
+impl AvatarTexture {
+    fn texture_id(&self) -> Option<egui::TextureId> {
+        match self {
+            AvatarTexture::Ready(texture) => Some(texture.id()),
+            AvatarTexture::Missing => None,
+        }
+    }
 }
 
 impl GitGraphApp {
@@ -39,6 +56,7 @@ impl GitGraphApp {
         let head_index = head_hash
             .as_ref()
             .and_then(|hh| all_commits.iter().position(|c| &c.hash == hh));
+        let avatar_loader = AvatarLoader::start(&repo_path, &all_commits);
 
         GitGraphApp {
             commits: all_commits.clone(),
@@ -53,6 +71,8 @@ impl GitGraphApp {
             all_branches,
             show_remote_branches: true,
             selected_branch: "All".to_string(),
+            avatar_loader,
+            avatar_textures: HashMap::new(),
         }
     }
 
@@ -93,6 +113,40 @@ impl GitGraphApp {
             Some((exp_row, exp_h)) if i > exp_row => base + exp_h,
             _ => base,
         }
+    }
+
+    fn drain_avatar_results(&mut self, ctx: &egui::Context) {
+        let mut received_any = false;
+        for AvatarResult { email, image } in self.avatar_loader.drain() {
+            let texture = match image {
+                Some(image) => {
+                    let texture = ctx.load_texture(
+                        format!("avatar:{email}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    AvatarTexture::Ready(texture)
+                }
+                None => AvatarTexture::Missing,
+            };
+            self.avatar_textures.insert(email, texture);
+            received_any = true;
+        }
+
+        if received_any {
+            ctx.request_repaint();
+        }
+    }
+
+    fn avatar_texture_ids(&self) -> Vec<Option<egui::TextureId>> {
+        self.commits
+            .iter()
+            .map(|commit| {
+                self.avatar_textures
+                    .get(&commit.email)
+                    .and_then(AvatarTexture::texture_id)
+            })
+            .collect()
     }
 
     /// Filter commits based on selected branch and remote visibility, then rebuild graph
@@ -205,6 +259,7 @@ impl GitGraphApp {
 impl eframe::App for GitGraphApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(egui::Visuals::dark());
+        self.drain_avatar_results(ctx);
 
         let bg_color = Color32::from_rgb(0x1e, 0x1e, 0x1e);
 
@@ -294,6 +349,7 @@ impl eframe::App for GitGraphApp {
                             origin,
                             Vec2::new(graph_width, total_height),
                         ));
+                        let avatar_texture_ids = self.avatar_texture_ids();
 
                         render::draw_graph(
                             &graph_painter,
@@ -304,6 +360,7 @@ impl eframe::App for GitGraphApp {
                             self.head_index,
                             bg_color,
                             expansion,
+                            &avatar_texture_ids,
                         );
 
                         // Handle click: determine which row was clicked
@@ -430,7 +487,7 @@ impl eframe::App for GitGraphApp {
                             );
 
                             // Date
-                            let date_x = origin.x + available_width - 300.0;
+                            let date_x = origin.x + available_width - 190.0;
                             let date_str = format_timestamp(commit.timestamp);
                             painter.text(
                                 Pos2::new(date_x, row_y),
@@ -440,18 +497,8 @@ impl eframe::App for GitGraphApp {
                                 Color32::from_rgb(0x88, 0x88, 0x88),
                             );
 
-                            // Author
-                            let author_x = origin.x + available_width - 180.0;
-                            painter.text(
-                                Pos2::new(author_x, row_y),
-                                egui::Align2::LEFT_CENTER,
-                                &commit.author,
-                                FontId::monospace(11.0),
-                                Color32::from_rgb(0x88, 0x88, 0xcc),
-                            );
-
                             // Short hash
-                            let hash_x = origin.x + available_width - 50.0;
+                            let hash_x = origin.x + available_width - 60.0;
                             painter.text(
                                 Pos2::new(hash_x, row_y),
                                 egui::Align2::LEFT_CENTER,

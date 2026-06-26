@@ -1,4 +1,5 @@
 mod app;
+mod avatar;
 mod git;
 mod graph;
 mod render;
