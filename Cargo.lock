@@ -1299,6 +1299,7 @@ dependencies = [
  "git2",
  "image",
  "serde",
+ "sha1",
  "ureq",
 ]
 
