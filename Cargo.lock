@@ -1298,7 +1298,9 @@ dependencies = [
  "eframe",
  "git2",
  "image",
+ "percent-encoding",
  "serde",
+ "serde_json",
  "sha1",
  "ureq",
 ]
