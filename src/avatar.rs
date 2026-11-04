@@ -481,10 +481,10 @@ fn load_or_fetch_avatar(
             Some(image)
         }
         AvatarFetch::NotFound => {
-            if cached_avatar.is_none() {
-                if let Some(cache) = cache {
-                    cache.store_missing_marker(email);
-                }
+            if cached_avatar.is_none()
+                && let Some(cache) = cache
+            {
+                cache.store_missing_marker(email);
             }
 
             logger.log(format!("{email}: avatar not found; stored missing marker"));
@@ -549,18 +549,19 @@ fn github_api_get(
     client: &ureq::Agent,
     auth: &GitHubAuth,
     url: &str,
-) -> Result<ureq::Response, ureq::Error> {
+) -> Result<ureq::Response, GitHubApiError> {
     let request = client
         .get(url)
         .set("Accept", "application/vnd.github+json")
         .set("X-GitHub-Api-Version", "2022-11-28");
 
-    if let Some(token) = auth.token() {
+    let result = if let Some(token) = auth.token() {
         let authorization = format!("Bearer {token}");
         request.set("Authorization", &authorization).call()
     } else {
         request.call()
-    }
+    };
+    result.map_err(|error| GitHubApiError::from_ureq(&error))
 }
 
 fn github_api_json<T: DeserializeOwned>(
@@ -572,19 +573,16 @@ fn github_api_json<T: DeserializeOwned>(
         Ok(response) => response
             .into_json::<T>()
             .map_err(|error| GitHubApiError::InvalidJson(error.to_string())),
-        Err(error) => {
-            let ureq_error = GitHubApiError::from_ureq(&error);
-            match gh_api_json::<T>(url) {
-                Ok(value) => Ok(value),
-                Err(gh_error) => {
-                    if auth.token().is_none() {
-                        Err(gh_error)
-                    } else {
-                        Err(ureq_error)
-                    }
+        Err(ureq_error) => match gh_api_json::<T>(url) {
+            Ok(value) => Ok(value),
+            Err(gh_error) => {
+                if auth.token().is_none() {
+                    Err(gh_error)
+                } else {
+                    Err(ureq_error)
                 }
             }
-        }
+        },
     }
 }
 
@@ -833,15 +831,13 @@ fn is_valid_github_username_char(ch: char) -> bool {
 }
 
 fn parse_github_remote_url(url: &str) -> Option<GitHubRemote> {
-    let path = if let Some(path) = url.strip_prefix("https://github.com/") {
-        path
-    } else if let Some(path) = url.strip_prefix("git@github.com:") {
-        path
-    } else if let Some(path) = url.strip_prefix("ssh://git@github.com/") {
-        path
-    } else {
-        return None;
-    };
+    let path = [
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))?;
 
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);

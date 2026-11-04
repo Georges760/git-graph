@@ -127,10 +127,11 @@ impl Vertex {
 
     fn get_point_connecting_to(&self, target_vertex: usize, target_branch: usize) -> Option<usize> {
         for (col, slot) in self.unavailable.iter().enumerate() {
-            if let Some(up) = slot {
-                if up.connects_to == Some(target_vertex) && up.on_branch == target_branch {
-                    return Some(col);
-                }
+            if let Some(up) = slot
+                && up.connects_to == Some(target_vertex)
+                && up.on_branch == target_branch
+            {
+                return Some(col);
             }
         }
         None
@@ -244,7 +245,7 @@ impl Graph {
 
     fn determine_path(
         start_at: usize,
-        vertices: &mut Vec<Vertex>,
+        vertices: &mut [Vertex],
         branches: &mut Vec<Branch>,
         available_colours: &mut Vec<usize>,
     ) {
@@ -293,7 +294,7 @@ impl Graph {
         start_at: usize,
         parent_id: Option<usize>,
         mut last_point: Point,
-        vertices: &mut Vec<Vertex>,
+        vertices: &mut [Vertex],
         branches: &mut Vec<Branch>,
         available_colours: &mut Vec<usize>,
     ) {
@@ -367,12 +368,8 @@ impl Graph {
                     break;
                 }
 
-                // If the next parent is already on a branch, stop
-                if let Some(next_pid) = current_parent_id {
-                    if !vertices[next_pid].is_not_on_branch() {
-                        // Don't stop - continue tracing to connect
-                    }
-                }
+                // Upstream determinePath ends the branch here when the parent was
+                // already on a branch; this port keeps tracing instead.
             }
         }
 
@@ -386,8 +383,8 @@ impl Graph {
         start_at: usize,
         parent_id: usize,
         mut last_point: Point,
-        vertices: &mut Vec<Vertex>,
-        branches: &mut Vec<Branch>,
+        vertices: &mut [Vertex],
+        branches: &mut [Branch],
     ) {
         let parent_branch = vertices[parent_id].on_branch.unwrap();
 

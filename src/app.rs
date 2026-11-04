@@ -195,10 +195,10 @@ impl GitGraphApp {
             if local_only && !branch.is_local {
                 continue;
             }
-            if let Some(&idx) = hash_to_idx.get(branch.commit_hash.as_str()) {
-                if reachable.insert(idx) {
-                    queue.push_back(idx);
-                }
+            if let Some(&idx) = hash_to_idx.get(branch.commit_hash.as_str())
+                && reachable.insert(idx)
+            {
+                queue.push_back(idx);
             }
         }
 
@@ -354,12 +354,14 @@ impl eframe::App for GitGraphApp {
                         render::draw_graph(
                             &graph_painter,
                             &self.graph,
-                            origin,
-                            scroll_offset,
-                            visible_height,
+                            render::Viewport {
+                                origin,
+                                scroll_offset,
+                                visible_height,
+                                expansion,
+                            },
                             self.head_index,
                             bg_color,
-                            expansion,
                             &avatar_texture_ids,
                         );
 
@@ -534,8 +536,7 @@ impl eframe::App for GitGraphApp {
                                 // Commit hash
                                 draw_detail_line(
                                     &painter,
-                                    detail_x,
-                                    dy,
+                                    Pos2::new(detail_x, dy),
                                     "Commit:",
                                     &commit.hash,
                                     label_color,
@@ -548,8 +549,7 @@ impl eframe::App for GitGraphApp {
                                 let parents = commit.parent_hashes.join(", ");
                                 draw_detail_line(
                                     &painter,
-                                    detail_x,
-                                    dy,
+                                    Pos2::new(detail_x, dy),
                                     "Parent:",
                                     &parents,
                                     label_color,
@@ -562,8 +562,7 @@ impl eframe::App for GitGraphApp {
                                 let author_str = format!("{} <{}>", commit.author, commit.email);
                                 draw_detail_line(
                                     &painter,
-                                    detail_x,
-                                    dy,
+                                    Pos2::new(detail_x, dy),
                                     "Author:",
                                     &author_str,
                                     label_color,
@@ -576,8 +575,7 @@ impl eframe::App for GitGraphApp {
                                 let date_str = format_timestamp(commit.timestamp);
                                 draw_detail_line(
                                     &painter,
-                                    detail_x,
-                                    dy,
+                                    Pos2::new(detail_x, dy),
                                     "Date:",
                                     &date_str,
                                     label_color,
@@ -608,7 +606,7 @@ impl eframe::App for GitGraphApp {
                                     // Separator line
                                     painter.line_segment(
                                         [Pos2::new(detail_x, dy), Pos2::new(detail_x + 400.0, dy)],
-                                        Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x44)),
+                                        Stroke::new(1.0_f32, Color32::from_rgb(0x44, 0x44, 0x44)),
                                     );
                                     dy += DETAIL_LINE_HEIGHT;
 
@@ -676,8 +674,7 @@ impl eframe::App for GitGraphApp {
 
 fn draw_detail_line(
     painter: &egui::Painter,
-    x: f32,
-    y: f32,
+    pos: Pos2,
     label: &str,
     value: &str,
     label_color: Color32,
@@ -685,14 +682,14 @@ fn draw_detail_line(
     font: &FontId,
 ) {
     painter.text(
-        Pos2::new(x, y),
+        pos,
         egui::Align2::LEFT_TOP,
         label,
         font.clone(),
         label_color,
     );
     painter.text(
-        Pos2::new(x + 60.0, y),
+        pos + Vec2::new(60.0, 0.0),
         egui::Align2::LEFT_TOP,
         value,
         font.clone(),
@@ -734,7 +731,7 @@ fn draw_label(
         painter.rect_stroke(
             badge_rect,
             CornerRadius::same(3),
-            Stroke::new(1.0, color),
+            Stroke::new(1.0_f32, color),
             StrokeKind::Outside,
         );
     }

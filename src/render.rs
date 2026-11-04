@@ -12,6 +12,15 @@ const HEAD_STROKE_WIDTH: f32 = 2.0;
 /// Expansion state: (expanded row index, panel height in pixels)
 pub type Expansion = Option<(usize, f32)>;
 
+/// Where the graph sits on screen and which part of it is scrolled into view
+#[derive(Clone, Copy)]
+pub struct Viewport {
+    pub origin: Pos2,
+    pub scroll_offset: f32,
+    pub visible_height: f32,
+    pub expansion: Expansion,
+}
+
 /// Convert grid coordinates to pixel coordinates, accounting for expansion
 fn grid_to_pixel(x: usize, y: usize, origin: Pos2, expansion: Expansion) -> Pos2 {
     let expand_offset = match expansion {
@@ -53,14 +62,17 @@ fn simplify_lines(lines: &[Line]) -> Vec<Line> {
 pub fn draw_graph(
     painter: &Painter,
     graph: &Graph,
-    origin: Pos2,
-    scroll_offset: f32,
-    visible_height: f32,
+    view: Viewport,
     head_index: Option<usize>,
     bg_color: Color32,
-    expansion: Expansion,
     avatar_textures: &[Option<TextureId>],
 ) {
+    let Viewport {
+        origin,
+        scroll_offset,
+        visible_height,
+        expansion,
+    } = view;
     let min_row = ((scroll_offset / GRID_Y) as usize).saturating_sub(2);
     let max_row = ((scroll_offset + visible_height) / GRID_Y) as usize + 2;
 
@@ -73,18 +85,14 @@ pub fn draw_graph(
             SHADOW_WIDTH,
             min_row,
             max_row,
-            true,
-            origin,
-            expansion,
+            view,
         );
     }
 
     // Draw colored branch lines
     for branch in &graph.branches {
         let color = graph::color_for_index(branch.colour);
-        draw_branch_lines(
-            painter, branch, color, LINE_WIDTH, min_row, max_row, false, origin, expansion,
-        );
+        draw_branch_lines(painter, branch, color, LINE_WIDTH, min_row, max_row, view);
     }
 
     // Draw commit circles on top
@@ -136,10 +144,11 @@ fn draw_branch_lines(
     width: f32,
     min_row: usize,
     max_row: usize,
-    is_shadow: bool,
-    origin: Pos2,
-    expansion: Expansion,
+    view: Viewport,
 ) {
+    let Viewport {
+        origin, expansion, ..
+    } = view;
     let simplified = simplify_lines(&branch.lines);
 
     for line in &simplified {
@@ -164,15 +173,7 @@ fn draw_branch_lines(
                         // Transition happens at top (locked to p1), then vertical stretch
                         let p1 = grid_to_pixel(line.p1.x, line.p1.y, origin, None);
                         let p_mid = grid_to_pixel(line.p2.x, line.p2.y, origin, None);
-                        draw_bezier_transition(
-                            painter,
-                            p1,
-                            p_mid,
-                            line.locked_first,
-                            color,
-                            width,
-                            is_shadow,
-                        );
+                        draw_bezier_transition(painter, p1, p_mid, line.locked_first, color, width);
                         // Vertical extension through the gap
                         let p_ext = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
                         painter.line_segment([p_mid, p_ext], Stroke::new(width, color));
@@ -184,15 +185,7 @@ fn draw_branch_lines(
                         painter.line_segment([p1, p_mid], Stroke::new(width, color));
                         // Transition after the gap
                         let p2 = grid_to_pixel(line.p2.x, line.p2.y, origin, expansion);
-                        draw_bezier_transition(
-                            painter,
-                            p_mid,
-                            p2,
-                            line.locked_first,
-                            color,
-                            width,
-                            is_shadow,
-                        );
+                        draw_bezier_transition(painter, p_mid, p2, line.locked_first, color, width);
                     }
                 }
                 continue;
@@ -208,7 +201,7 @@ fn draw_branch_lines(
             painter.line_segment([p1, p2], Stroke::new(width, color));
         } else {
             // Curved line (column transition) using cubic Bezier
-            draw_bezier_transition(painter, p1, p2, line.locked_first, color, width, is_shadow);
+            draw_bezier_transition(painter, p1, p2, line.locked_first, color, width);
         }
     }
 }
@@ -220,7 +213,6 @@ fn draw_bezier_transition(
     locked_first: bool,
     color: Color32,
     width: f32,
-    _is_shadow: bool,
 ) {
     // Rounded style: cubic Bezier curve
     // Control points offset vertically by CURVE_D
