@@ -1,3 +1,11 @@
+//! Commit graph layout.
+//!
+//! The layout algorithm (`determine_path` and helpers), color palette and grid
+//! constants are ported from the Git Graph VS Code extension by mhutchie
+//! (<https://github.com/mhutchie/vscode-git-graph>, `web/graph.ts`), based on
+//! its last MIT-licensed version (commit 4af8583, 2019-05-09). Its license is
+//! reproduced in `licenses/LICENSE-vscode-git-graph`.
+
 use std::collections::HashMap;
 
 use eframe::egui;

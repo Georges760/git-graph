@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Native desktop git graph visualizer built with egui"
+license = "MIT"
 repository = "https://github.com/Georges760/git-graph"
 
 [dependencies]

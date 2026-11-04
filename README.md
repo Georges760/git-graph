@@ -6,9 +6,10 @@ A native desktop git graph visualizer built in Rust with [egui](https://github.c
 
 - Commit graph with colored branch/merge lines and Bezier curves
 - Branch and tag labels as colored badges
-- Commit details: message, author, date, short hash
-- Branch filtering
-- Expandable commit details
+- Commit table: message, date, author, short hash
+- Click a commit to expand its details: full message, parents, and changed files with line counts
+- Branch filtering: show a single branch, or hide remote branches
+- GitHub author avatars on commit nodes, cached on disk
 - Scroll-aware rendering (only draws visible rows)
 
 ## Installation
@@ -39,7 +40,7 @@ nix run github:Georges760/git-graph
 
 ### Build from source
 
-Requires Rust (edition 2024) and system libraries: wayland, libxkbcommon, libGL, vulkan-loader.
+Requires Rust 1.88 or later and these system libraries: wayland, libxkbcommon, libGL, vulkan-loader.
 
 ```bash
 cargo build --release
@@ -55,15 +56,26 @@ git-graph
 git-graph /path/to/repo
 ```
 
+### Avatars
+
+If the repository has a GitHub remote, git-graph fetches author avatars from the GitHub API in the background. It caches them in `$XDG_CACHE_HOME/git-graph/avatars` (by default `~/.cache/git-graph/avatars`).
+
+Private repositories need a token. Set `GIT_GRAPH_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, or log in with `gh auth login`.
+
+To debug avatar lookup, set `GIT_GRAPH_AVATAR_LOG=1`. You can also run `git-graph --debug-avatars [path]`, which resolves avatars and logs each step without opening a window.
+
 ## Architecture
 
-The app has four modules with a one-way data pipeline:
+The app has five modules:
 
-1. **`git.rs`** — Extracts commits, branches, tags, and HEAD from a `git2::Repository`
-2. **`graph.rs`** — Computes 2D graph layout (column assignments, colors, branch lines)
-3. **`render.rs`** — Paints the graph onto an egui `Painter` (lines, curves, commit dots)
-4. **`app.rs`** — egui `App` implementation with scrollable commit table and ref labels
+1. **`git.rs`** — Extracts commits, branches, tags, and HEAD from a `git2::Repository`, and loads per-commit diffs on demand
+2. **`graph.rs`** — Computes the 2D graph layout (column assignments, colors, branch lines)
+3. **`render.rs`** — Paints the graph onto an egui `Painter` (lines, curves, commit dots, avatars)
+4. **`app.rs`** — egui `App` implementation: scrollable commit table, ref labels, branch filter, commit details
+5. **`avatar.rs`** — Resolves GitHub author avatars on a background thread, with an on-disk cache
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
+
+The graph layout algorithm, color palette and grid constants in `src/graph.rs` are ported from the [Git Graph](https://github.com/mhutchie/vscode-git-graph) VS Code extension by mhutchie. They are based on its last MIT-licensed version (commit `4af8583`, May 2019), whose license is in [licenses/LICENSE-vscode-git-graph](licenses/LICENSE-vscode-git-graph).
