@@ -1,0 +1,4 @@
+[env]
+# blit-executor (pulled in by blit-desktop) enables `#![feature(must_not_suspend)]`,
+# which only turns on a lint. Allow that one crate to build on a stable toolchain.
+RUSTC_BOOTSTRAP = "blit_executor"

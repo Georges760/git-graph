@@ -8,8 +8,6 @@
 
 use std::collections::HashMap;
 
-use eframe::egui;
-
 use crate::git::CommitInfo;
 
 // Grid configuration
@@ -35,22 +33,47 @@ pub const COLORS: &[[u8; 3]] = &[
     [0xff, 0xcc, 0x00], // #ffcc00
 ];
 
-pub fn color_for_index(idx: usize) -> egui::Color32 {
-    let c = COLORS[idx % COLORS.len()];
-    egui::Color32::from_rgb(c[0], c[1], c[2])
+pub fn colour_rgb(idx: usize) -> [u8; 3] {
+    COLORS[idx % COLORS.len()]
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Point {
-    pub x: usize,
-    pub y: usize,
+struct Point {
+    x: usize,
+    y: usize,
 }
 
 #[derive(Clone, Debug)]
-pub struct Line {
-    pub p1: Point,
-    pub p2: Point,
+struct Line {
+    p1: Point,
+    p2: Point,
+    locked_first: bool,
+}
+
+/// One line of the graph between a row and the row below it.
+///
+/// The layout only ever connects adjacent rows, so every line in the graph is
+/// one of these, and each row can be drawn on its own from [`Graph::rows`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    /// column in the upper row
+    pub from: usize,
+    /// column in the lower row
+    pub to: usize,
+    pub colour: usize,
+    /// when the column changes, whether the transition happens next to the upper
+    /// row (true: the line moves right, or a merge joins an existing branch) or
+    /// next to the lower row (false)
     pub locked_first: bool,
+}
+
+/// The segments touching one row.
+#[derive(Clone, Debug, Default)]
+pub struct RowLines {
+    /// segments arriving from the row above
+    pub up: Vec<Segment>,
+    /// segments leaving to the row below
+    pub down: Vec<Segment>,
 }
 
 /// Track which columns are used at each vertex row
@@ -147,16 +170,18 @@ impl Vertex {
 }
 
 #[derive(Clone, Debug)]
-pub struct Branch {
-    pub colour: usize,
-    pub lines: Vec<Line>,
-    pub end: usize,
+struct Branch {
+    colour: usize,
+    lines: Vec<Line>,
+    end: usize,
 }
 
 pub struct Graph {
-    pub branches: Vec<Branch>,
     pub vertex_columns: Vec<usize>,  // x-column for each commit
     pub vertex_colours: Vec<usize>,  // colour index for each commit
+    /// line segments touching each row, indexed like `vertex_columns`
+    pub rows: Vec<RowLines>,
+    /// number of columns used by commits and lines
     pub max_columns: usize,
 }
 
@@ -164,9 +189,9 @@ impl Graph {
     pub fn build(commits: &[CommitInfo]) -> Self {
         if commits.is_empty() {
             return Graph {
-                branches: Vec::new(),
                 vertex_columns: Vec::new(),
                 vertex_colours: Vec::new(),
+                rows: Vec::new(),
                 max_columns: 0,
             };
         }
@@ -243,10 +268,30 @@ impl Graph {
             })
             .collect();
 
+        let mut rows = vec![RowLines::default(); vertices.len()];
+        for branch in &branches {
+            for line in &branch.lines {
+                debug_assert_eq!(
+                    line.p2.y,
+                    line.p1.y + 1,
+                    "graph lines connect adjacent rows"
+                );
+                max_columns = max_columns.max(line.p1.x.max(line.p2.x) + 1);
+                let segment = Segment {
+                    from: line.p1.x,
+                    to: line.p2.x,
+                    colour: branch.colour,
+                    locked_first: line.locked_first,
+                };
+                rows[line.p1.y].down.push(segment);
+                rows[line.p2.y].up.push(segment);
+            }
+        }
+
         Graph {
-            branches,
             vertex_columns,
             vertex_colours,
+            rows,
             max_columns,
         }
     }
@@ -315,9 +360,12 @@ impl Graph {
             end: vertices.len(),
         });
 
-        // Add starting vertex to branch
-        vertices[start_at].on_branch = Some(branch_idx);
-        vertices[start_at].x = last_point.x;
+        // Add starting vertex to branch, unless it is already on one (like upstream's
+        // addToBranch): a merge keeps its first branch when a later parent starts another
+        if vertices[start_at].is_not_on_branch() {
+            vertices[start_at].on_branch = Some(branch_idx);
+            vertices[start_at].x = last_point.x;
+        }
         vertices[start_at].register_unavailable_point(
             last_point.x,
             Some(start_at),

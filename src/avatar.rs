@@ -8,7 +8,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use eframe::egui::ColorImage;
 use git2::Repository;
 use image::imageops::FilterType;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -34,10 +33,17 @@ struct GitHubRemote {
     repo: String,
 }
 
+/// A decoded avatar: square, straight-alpha RGBA8, already masked to a circle.
+#[derive(Clone, Debug)]
+pub struct AvatarImage {
+    pub size: usize,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct AvatarResult {
     pub email: String,
-    pub image: Option<ColorImage>,
+    pub image: Option<AvatarImage>,
 }
 
 pub struct AvatarLoader {
@@ -151,7 +157,13 @@ pub fn debug_avatar_loading(repo_path: &Path, commits: &[CommitInfo]) {
 }
 
 impl AvatarLoader {
-    pub fn start(repo_path: &Path, commits: &[CommitInfo]) -> Self {
+    /// Starts resolving avatars on a background thread. `wake` is called after each
+    /// result is queued so the UI can redraw and pick it up with [`AvatarLoader::drain`].
+    pub fn start(
+        repo_path: &Path,
+        commits: &[CommitInfo],
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let logger = AvatarLogger::new();
         let remote = find_github_remote(repo_path);
         let Some(remote) = remote else {
@@ -194,6 +206,7 @@ impl AvatarLoader {
                 if sender.send(AvatarResult { email, image }).is_err() {
                     return;
                 }
+                wake();
             }
         });
 
@@ -213,12 +226,29 @@ impl AvatarLoader {
     }
 }
 
+/// Avatars already in the disk cache, fresh or stale, without network access.
+pub fn load_cached(commits: &[CommitInfo]) -> Vec<AvatarResult> {
+    let Some(cache) = AvatarCache::new() else {
+        return Vec::new();
+    };
+    collect_avatar_requests(commits)
+        .into_iter()
+        .filter_map(|(email, _)| {
+            let cached = cache.cached_avatar(&email)?;
+            Some(AvatarResult {
+                email,
+                image: Some(cached.image),
+            })
+        })
+        .collect()
+}
+
 struct AvatarCache {
     dir: PathBuf,
 }
 
 struct CachedAvatar {
-    image: ColorImage,
+    image: AvatarImage,
     fresh: bool,
 }
 
@@ -413,7 +443,7 @@ fn load_or_fetch_avatar(
     email: &str,
     commits: &[String],
     logger: &AvatarLogger,
-) -> Option<ColorImage> {
+) -> Option<AvatarImage> {
     let cached_avatar = cache.as_ref().and_then(|cache| cache.cached_avatar(email));
     if let Some(cached_avatar) = &cached_avatar {
         if cached_avatar.fresh {
@@ -765,7 +795,7 @@ fn fetch_public_github_avatar_bytes(client: &ureq::Agent, username: &str) -> Opt
     download_avatar_bytes(client, &url)
 }
 
-fn decode_avatar_image(bytes: &[u8]) -> Option<ColorImage> {
+fn decode_avatar_image(bytes: &[u8]) -> Option<AvatarImage> {
     let image = image::load_from_memory(bytes).ok()?;
     let mut rgba = image
         .resize_to_fill(
@@ -777,10 +807,10 @@ fn decode_avatar_image(bytes: &[u8]) -> Option<ColorImage> {
         .into_raw();
 
     apply_circle_alpha_mask(&mut rgba, AVATAR_TEXTURE_SIZE);
-    Some(ColorImage::from_rgba_unmultiplied(
-        [AVATAR_TEXTURE_SIZE, AVATAR_TEXTURE_SIZE],
-        &rgba,
-    ))
+    Some(AvatarImage {
+        size: AVATAR_TEXTURE_SIZE,
+        rgba,
+    })
 }
 
 fn apply_circle_alpha_mask(rgba: &mut [u8], size: usize) {

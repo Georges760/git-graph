@@ -1,5 +1,5 @@
 {
-  description = "Native desktop git graph visualizer";
+  description = "Native git graph visualizer for the desktop and the terminal";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -16,12 +16,11 @@
 
       pkgsFor = system: nixpkgs.legacyPackages.${system};
 
+      # loaded at runtime by the desktop window (winit dlopens them)
       runtimeLibs =
         pkgs: with pkgs; [
           wayland
           libxkbcommon
-          libGL
-          vulkan-loader
         ];
 
       mkPackage =
@@ -32,16 +31,17 @@
 
           src = ./.;
 
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            # blit is a git dependency
+            allowBuiltinFetchGit = true;
+          };
+
+          # same as .cargo/config.toml: blit-executor uses a lint-only nightly feature
+          env.RUSTC_BOOTSTRAP = "blit_executor";
 
           nativeBuildInputs = with pkgs; [
             pkg-config
-            perl
-            makeWrapper
-          ];
-
-          buildInputs = with pkgs; [
-            openssl
           ];
 
           postFixup = ''
