@@ -2,11 +2,16 @@
 name = "git-graph"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Native desktop git graph visualizer built with egui"
+repository = "https://github.com/Georges760/git-graph"
 
 [dependencies]
-eframe = "0.31"
-git2 = { version = "0.20", features = ["vendored-openssl"] }
 chrono = "0.4"
+eframe = "0.31"
+# Only local repository access is needed (no fetch/push), so leave out libgit2's
+# HTTPS/SSH transports and the OpenSSL/libssh2 builds they pull in.
+git2 = { version = "0.20", default-features = false }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
