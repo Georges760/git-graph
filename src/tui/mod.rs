@@ -9,16 +9,17 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-use blit::{Frame, FrameInfo, Input, Key, KeyInput, KeyboardEvent, Modifiers, Sides, Size};
+use blit::input::{Input, Key, KeyInput, Modifiers};
+use blit::{Constraints, FrameInfo, KeyboardEvent, Sides, Size, Tree};
 use blit_tui::{
-    BoundsClip, RendererConfig, Session, TuiContext, TuiRenderer, Ui,
-    atom::Block,
+    RendererConfig, Session, TuiContext, TuiRenderer, Ui,
     color::Color,
     interact,
     layout::{Align, Sizing, flex},
-    text::{TextAttributes, TextOptions, TextOverflow},
-    widget::{ScrollState, Text, UniformList},
+    text::{Text, TextAttributes, TextOptions, TextOverflow},
+    widgets::block::Block,
 };
+use blit_widget::scroll::{ScrollList, ScrollListState};
 
 use self::graph::{RowGraph, colour, graph_width};
 use crate::git::{CommitDetails, CommitInfo, FileStatus};
@@ -47,6 +48,8 @@ mod colors {
     pub const SCROLL_THUMB: Color = Color::Rgb(0x55, 0x55, 0x58);
 }
 
+type ListState = ScrollListState<i32>;
+
 pub fn run(model: Model, repo_name: String) -> io::Result<()> {
     let mut app = App::new(model, repo_name);
     let mut context = TuiContext::default();
@@ -57,46 +60,47 @@ pub fn run(model: Model, repo_name: String) -> io::Result<()> {
 
 /// Renders the TUI offscreen after replaying `keys`, and returns the screen as text.
 ///
-/// Keys are single characters or `up`, `down`, `pgup`, `pgdn`, `home`, `end`, `enter`, `esc`.
+/// Keys are `up`, `down`, `pgup`, `pgdn`, `home`, `end`, `enter`, `esc`, or text
+/// typed as one input (`jj` is two presses delivered together).
 pub fn snapshot(
     model: Model,
     repo_name: String,
     columns: u16,
     rows: u16,
     keys: &[String],
-) -> Result<String, String> {
-    let inputs = keys
-        .iter()
-        .map(|key| parse_key(key))
-        .collect::<Result<Vec<_>, _>>()?;
+) -> String {
     let mut app = App::new(model, repo_name);
     let mut context = TuiContext::new(TuiRenderer::new(
         RendererConfig::new().columns(columns).rows(rows),
     ));
     let info = FrameInfo::new(Size::new(i32::from(columns), i32::from(rows)));
-    let mut frame = Frame::<TuiContext>::default();
+    let mut tree = Tree::<TuiContext>::default();
     let mut time = Duration::ZERO;
-    let mut step = |frame: &mut Frame<TuiContext>, context: &mut TuiContext, input: Input<i32>| {
+    let mut step = |tree: &mut Tree<TuiContext>, context: &mut TuiContext, input: Input<i32>| {
         time += Duration::from_millis(16);
-        frame.build(context, info, time, input, |ui: Ui<'_>| app.ui(ui));
-        frame.layout(context);
+        tree.build(context, info, time, input, |ui: Ui<'_>| app.ui(ui));
+        tree.layout(context);
     };
-    for input in std::iter::once(Input::None).chain(inputs) {
-        step(&mut frame, &mut context, input);
+    for input in std::iter::once(Input::None).chain(keys.iter().map(|key| parse_key(key))) {
+        step(&mut tree, &mut context, input);
         for _ in 0..30 {
-            if !frame.has_pending_redraw() {
+            if !tree.has_pending_redraw() {
                 break;
             }
-            step(&mut frame, &mut context, Input::None);
+            step(&mut tree, &mut context, Input::None);
         }
     }
-    context.begin_paint();
-    frame.paint(&mut context);
-    context.finish_paint();
-    Ok(context.renderer().plain_text())
+    context.renderer.begin_frame();
+    tree.paint(
+        &mut context,
+        |cx, area, _| cx.renderer.push_clip(area),
+        |cx| cx.renderer.pop_clip(),
+    );
+    context.renderer.end_frame();
+    context.renderer.plain_text()
 }
 
-fn parse_key(key: &str) -> Result<Input<i32>, String> {
+fn parse_key(key: &str) -> Input<i32> {
     let named = match key {
         "up" => Key::ArrowUp,
         "down" => Key::ArrowDown,
@@ -106,20 +110,14 @@ fn parse_key(key: &str) -> Result<Input<i32>, String> {
         "end" => Key::End,
         "enter" => Key::Enter,
         "esc" => Key::Escape,
-        _ => {
-            let mut chars = key.chars();
-            return match (chars.next(), chars.next()) {
-                (Some(character), None) => Ok(Input::Text(character)),
-                _ => Err(format!("unknown key {key}")),
-            };
-        }
+        text => return Input::Text(text.into()),
     };
-    Ok(Input::Key(KeyInput {
+    Input::Key(KeyInput {
         key: named,
         modifiers: Modifiers::NONE,
         pressed: true,
         repeat: false,
-    }))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,55 +137,72 @@ enum Action {
     Quit,
 }
 
-fn map_key(event: KeyboardEvent) -> Option<Action> {
+/// up to this many keys typed together are handled, in order
+const MAX_KEYS: usize = 8;
+
+/// the actions for one keyboard event: the terminal merges text typed between
+/// two frames (key repeat) into one event
+type Actions = [Option<Action>; MAX_KEYS];
+
+fn map_key(event: KeyboardEvent<'_>) -> Option<Actions> {
+    let mut actions = [None; MAX_KEYS];
     match event {
-        KeyboardEvent::Text(character) => match character {
-            'j' => Some(Action::Down),
-            'k' => Some(Action::Up),
-            'g' => Some(Action::Top),
-            'G' => Some(Action::Bottom),
-            'J' => Some(Action::DetailsDown),
-            'K' => Some(Action::DetailsUp),
-            'b' => Some(Action::Branches),
-            'r' => Some(Action::Remotes),
-            'q' => Some(Action::Quit),
-            _ => None,
-        },
+        KeyboardEvent::Text(text) => {
+            for (slot, character) in actions.iter_mut().zip(text.chars()) {
+                *slot = match character {
+                    'j' => Some(Action::Down),
+                    'k' => Some(Action::Up),
+                    'g' => Some(Action::Top),
+                    'G' => Some(Action::Bottom),
+                    'J' => Some(Action::DetailsDown),
+                    'K' => Some(Action::DetailsUp),
+                    'b' => Some(Action::Branches),
+                    'r' => Some(Action::Remotes),
+                    'q' => Some(Action::Quit),
+                    _ => None,
+                };
+            }
+        }
         KeyboardEvent::Key(KeyInput {
             key,
             modifiers,
             pressed: true,
             ..
-        }) => match key {
-            Key::ArrowDown => Some(Action::Down),
-            Key::ArrowUp => Some(Action::Up),
-            Key::PageDown => Some(Action::PageDown),
-            Key::PageUp => Some(Action::PageUp),
-            Key::Home => Some(Action::Top),
-            Key::End => Some(Action::Bottom),
-            Key::Enter => Some(Action::Enter),
-            Key::Escape => Some(Action::Escape),
-            Key::Character('c') if modifiers.control() => Some(Action::Quit),
-            Key::Character('d') if modifiers.control() => Some(Action::PageDown),
-            Key::Character('u') if modifiers.control() => Some(Action::PageUp),
-            _ => None,
-        },
-        KeyboardEvent::Key(_) => None,
+        }) => {
+            actions[0] = match key {
+                Key::ArrowDown => Some(Action::Down),
+                Key::ArrowUp => Some(Action::Up),
+                Key::PageDown => Some(Action::PageDown),
+                Key::PageUp => Some(Action::PageUp),
+                Key::Home => Some(Action::Top),
+                Key::End => Some(Action::Bottom),
+                Key::Enter => Some(Action::Enter),
+                Key::Escape => Some(Action::Escape),
+                Key::Character('c') if modifiers.control() => Some(Action::Quit),
+                Key::Character('d') if modifiers.control() => Some(Action::PageDown),
+                Key::Character('u') if modifiers.control() => Some(Action::PageUp),
+                _ => None,
+            };
+        }
+        KeyboardEvent::Key(_) => {}
     }
+    actions.iter().any(Option::is_some).then_some(actions)
 }
 
 /// branch picker state; option 0 is every branch
 struct Picker {
     cursor: usize,
-    scroll: ScrollState,
+    scroll: ListState,
 }
 
 struct App {
     model: Model,
     repo_name: String,
     cursor: usize,
-    list: ScrollState,
-    details: ScrollState,
+    list: ListState,
+    /// commit rows visible in the list, as of the last frame
+    list_rows: i32,
+    details: ListState,
     picker: Option<Picker>,
 }
 
@@ -197,8 +212,9 @@ impl App {
             model,
             repo_name,
             cursor: 0,
-            list: ScrollState::new(),
-            details: ScrollState::new(),
+            list: ListState::default(),
+            list_rows: 1,
+            details: ListState::default(),
             picker: None,
         }
     }
@@ -214,7 +230,8 @@ impl App {
             .collect()
     }
 
-    fn apply(&mut self, action: Action, quit: &mut bool) {
+    /// returns whether the app should quit
+    fn apply(&mut self, action: Action) -> bool {
         if let Some(picker) = &mut self.picker {
             let count = self.model.visible_branches().count() + 1;
             match action {
@@ -230,14 +247,14 @@ impl App {
                     self.reset_list();
                 }
                 Action::Escape | Action::Branches => self.picker = None,
-                Action::Quit => *quit = true,
+                Action::Quit => return true,
                 _ => {}
             }
-            return;
+            return false;
         }
 
         let last = self.model.commits.len().saturating_sub(1);
-        let page = (self.list.viewport_extent.max(2) - 1) as usize;
+        let page = (self.list_rows.max(2) - 1) as usize;
         let moved = match action {
             Action::Up => self.move_cursor(self.cursor.saturating_sub(1)),
             Action::Down => self.move_cursor((self.cursor + 1).min(last)),
@@ -247,7 +264,7 @@ impl App {
             Action::Bottom => self.move_cursor(last),
             Action::Enter => {
                 self.model.toggle_expanded(self.cursor);
-                self.details = ScrollState::new();
+                self.details = ListState::default();
                 false
             }
             Action::Escape => {
@@ -262,7 +279,7 @@ impl App {
                     .position(|option| *option == current);
                 self.picker = Some(Picker {
                     cursor: cursor.unwrap_or(0),
-                    scroll: ScrollState::new(),
+                    scroll: ListState::default(),
                 });
                 false
             }
@@ -273,21 +290,19 @@ impl App {
                 false
             }
             Action::DetailsUp => {
-                self.details.scroll_by(-1, None);
+                self.details.scroll_by(-1);
                 false
             }
             Action::DetailsDown => {
-                self.details.scroll_by(1, None);
+                self.details.scroll_by(1);
                 false
             }
-            Action::Quit => {
-                *quit = true;
-                false
-            }
+            Action::Quit => return true,
         };
         if moved {
             self.reveal_cursor();
         }
+        false
     }
 
     /// returns whether the cursor moved
@@ -299,43 +314,42 @@ impl App {
         // the details pane follows the cursor while it is open
         if self.model.expanded.is_some() {
             self.model.toggle_expanded(row);
-            self.details = ScrollState::new();
+            self.details = ListState::default();
         }
         true
     }
 
+    /// scrolls just enough to show the cursor
     fn reveal_cursor(&mut self) {
-        let viewport = self.list.viewport_extent.max(1);
-        let cursor = self.cursor as i32;
-        let offset = self.list.offset;
-        if cursor < offset {
-            self.list.scroll_to(cursor, None);
-        } else if cursor >= offset + viewport {
-            self.list.scroll_to(cursor - viewport + 1, None);
+        let rows = self.list_rows.max(1) as usize;
+        let (first, _) = self.list.position();
+        if self.cursor < first {
+            self.list.jump_to(self.cursor, 0);
+        } else if self.cursor >= first + rows {
+            self.list.jump_to(self.cursor + 1 - rows, 0);
         }
     }
 
     fn reset_list(&mut self) {
         self.cursor = 0;
-        self.list = ScrollState::new();
-        self.details = ScrollState::new();
+        self.list = ListState::default();
+        self.details = ListState::default();
     }
 
     fn ui(&mut self, mut ui: Ui<'_>) {
         let screen = ui.screen();
-        let action = ui.interact(interact::keyboard(map_key));
-        let mut quit = false;
-        if let Some(action) = action {
-            self.apply(action, &mut quit);
-        }
-        if quit {
-            ui.context_mut().quit();
-            return;
+        if let Some(actions) = ui.interact(interact::keyboard(map_key)) {
+            for action in actions.into_iter().flatten() {
+                if self.apply(action) {
+                    ui.context_mut().quit = true;
+                    return;
+                }
+            }
         }
 
         let mut root = ui.layout(flex::column().align(Align::Stretch));
         root.child()
-            .item(flex::item().height(Sizing::fixed(1)))
+            .item(flex::item().height(1))
             .build(|ui: Ui<'_>| header(ui, &self.model, &self.repo_name));
 
         if let Some(picker) = &mut self.picker {
@@ -346,68 +360,63 @@ impl App {
                         .map(|branch| Some(branch.name.as_str())),
                 )
                 .collect::<Vec<_>>();
-            let cursor = picker.cursor;
             let selected = self.model.selected_branch.as_deref();
-            root.child().item(flex::item().grow()).build(
-                UniformList::new(&mut picker.scroll, options.into_iter().enumerate())
-                    .item_extent(1)
-                    .scrollbar_thickness(1)
-                    .minimum_thumb_extent(1)
-                    .clip(BoundsClip)
-                    .build_scrollbar(
-                        |ui: Ui<'_>, (index, option): (usize, Option<&str>)| {
-                            let mut line = ui.layout(flex::row().padding(Sides::new().left(2)));
-                            if index == cursor {
-                                line.insert(Block::new().background(colors::CURSOR));
-                            }
-                            let marker = if option == selected { "● " } else { "  " };
-                            line.child().insert(
-                                Text::new(format_args!(
-                                    "{marker}{}",
-                                    option.unwrap_or("All branches")
-                                ))
-                                .color(if index == cursor {
-                                    colors::TEXT_STRONG
-                                } else {
-                                    colors::TEXT
-                                }),
-                            );
-                        },
-                        scroll_track,
-                        scroll_thumb,
-                    ),
-            );
+            let mut rows = ScrollList::new(&mut picker.scroll)
+                .count(options.len())
+                .minimum_thumb_extent(1)
+                .begin(root.child().item(flex::item().grow()).clip(0));
+            while let Some((index, ui)) = rows.next() {
+                let option = options[index];
+                let mut line = ui.layout(flex::row()).pad(Sides::new().left(2));
+                if index == picker.cursor {
+                    line.insert(Block::new().background(colors::CURSOR));
+                }
+                let marker = if option == selected { "● " } else { "  " };
+                let color = if index == picker.cursor {
+                    colors::TEXT_STRONG
+                } else {
+                    colors::TEXT
+                };
+                line.child().insert(
+                    Text::new(format_args!("{marker}{}", option.unwrap_or("All branches")))
+                        .color(color),
+                );
+            }
+            rows.scrollbar(scroll_track, scroll_thumb);
         } else {
+            let details = self.model.expanded.and_then(|row| {
+                Some(detail_lines(
+                    &self.model.commits[row],
+                    self.model.details(row)?,
+                ))
+            });
+            let details_height = details.as_ref().map_or(0, |lines| {
+                (lines.len() as i32).min((screen.height * 2 / 5).max(6))
+            });
+            self.list_rows = screen.height - 2 - details_height;
+
             let graph = self.model.graph.clone();
             let cursor = self.cursor;
             let wide = screen.width >= 110;
             let model = &self.model;
             let mut clicked = None;
-            root.child().item(flex::item().grow()).build(
-                UniformList::new(&mut self.list, 0..model.commits.len())
-                    .item_extent(1)
-                    .scrollbar_thickness(1)
-                    .minimum_thumb_extent(1)
-                    .clip(BoundsClip)
-                    .build_scrollbar(
-                        |ui: Ui<'_>, row: usize| {
-                            if commit_row(ui, model, &graph, row == cursor, wide, row) {
-                                clicked = Some(row);
-                            }
-                        },
-                        scroll_track,
-                        scroll_thumb,
-                    ),
-            );
+            let mut rows = ScrollList::new(&mut self.list)
+                .count(model.commits.len())
+                .minimum_thumb_extent(1)
+                .begin(root.child().item(flex::item().grow()).clip(0));
+            while let Some((row, ui)) = rows.next() {
+                if commit_row(ui, model, &graph, row == cursor, wide, row) {
+                    clicked = Some(row);
+                }
+            }
+            rows.scrollbar(scroll_track, scroll_thumb);
 
-            if let Some(row) = model.expanded
-                && let Some(details) = model.details(row)
-            {
-                let lines = detail_lines(&model.commits[row], details);
-                let height = (lines.len() as i32).min((screen.height * 2 / 5).max(6));
-                root.child()
-                    .item(flex::item().height(Sizing::fixed(height)))
-                    .build(|ui: Ui<'_>| details_pane(ui, &lines, &mut self.details));
+            if let Some(lines) = &details {
+                details_pane(
+                    root.child().item(flex::item().height(details_height)),
+                    lines,
+                    &mut self.details,
+                );
             }
 
             // the list was built before the click moved the cursor
@@ -419,13 +428,13 @@ impl App {
         }
 
         root.child()
-            .item(flex::item().height(Sizing::fixed(1)))
+            .item(flex::item().height(1))
             .build(|ui: Ui<'_>| footer(ui, self.picker.is_some()));
     }
 }
 
 fn header(ui: Ui<'_>, model: &Model, repo_name: &str) {
-    let mut bar = ui.layout(flex::row().gap(2).padding(Sides::xy(1, 0)));
+    let mut bar = ui.layout(flex::row().gap(2)).pad(Sides::xy(1, 0));
     bar.insert(Block::new().background(colors::BAR));
     bar.child().insert(
         Text::new(repo_name)
@@ -456,7 +465,7 @@ fn header(ui: Ui<'_>, model: &Model, repo_name: &str) {
 }
 
 fn footer(ui: Ui<'_>, picking: bool) {
-    let mut bar = ui.layout(flex::row().padding(Sides::xy(1, 0)));
+    let mut bar = ui.layout(flex::row()).pad(Sides::xy(1, 0));
     bar.insert(Block::new().background(colors::BAR));
     let hints = if picking {
         "↑↓ choose · enter select · esc cancel"
@@ -474,7 +483,12 @@ fn ellipsis() -> TextOptions {
     TextOptions::new().overflow(TextOverflow::Ellipsis)
 }
 
-fn scroll_track(mut ui: Ui<'_>) {
+/// the track sets the scrollbar's thickness
+fn scroll_track(ui: Ui<'_>) {
+    let mut ui = ui.constrain(Constraints {
+        min: Size::uniform(1),
+        max: Size::uniform(<i32 as blit::Scalar>::UNBOUNDED),
+    });
     ui.insert(Block::new().background(colors::SCROLL_TRACK));
 }
 
@@ -493,20 +507,28 @@ fn commit_row(
 ) -> bool {
     let commit = &model.commits[row];
     let press = ui.interact(interact::press());
-    let mut line = ui.layout(flex::row().gap(1).padding(Sides::new().left(1).right(1)));
+    let mut line = ui
+        .layout(flex::row().gap(1))
+        .pad(Sides::new().left(1).right(1));
     if cursor {
         line.insert(Block::new().background(colors::CURSOR));
     } else if press.hovered {
         line.insert(Block::new().background(colors::HOVER));
     }
 
-    line.child()
-        .item(flex::item().width(Sizing::fixed(graph_width(graph))))
-        .insert(RowGraph {
-            graph: graph.clone(),
-            row,
-            head: model.is_head(row),
-        });
+    {
+        let mut cells = line
+            .child()
+            .item(flex::item().width(graph_width(graph)).height(1));
+        cells.paint(
+            RowGraph {
+                graph: graph.clone(),
+                row,
+                head: model.is_head(row),
+            }
+            .into_paint(),
+        );
+    }
 
     if let Some(refs) = model.refs.get(&commit.hash) {
         let local = colour(graph.vertex_colours[row]);
@@ -542,19 +564,17 @@ fn commit_row(
                 .options(ellipsis()),
         );
     if wide {
-        line.child()
-            .item(flex::item().width(Sizing::fixed(18)))
-            .insert(
-                Text::new(&commit.author)
-                    .color(colors::TEXT_MUTED)
-                    .options(ellipsis()),
-            );
+        line.child().item(flex::item().width(18)).insert(
+            Text::new(&commit.author)
+                .color(colors::TEXT_MUTED)
+                .options(ellipsis()),
+        );
     }
     line.child()
-        .item(flex::item().width(Sizing::fixed(16)))
+        .item(flex::item().width(16))
         .insert(Text::new(&format_timestamp(commit.timestamp)).color(colors::TEXT_MUTED));
     line.child()
-        .item(flex::item().width(Sizing::fixed(7)))
+        .item(flex::item().width(7))
         .insert(Text::new(&commit.short_hash).color(colors::TEXT_DIM));
     press.clicked
 }
@@ -614,52 +634,47 @@ fn detail_lines(commit: &CommitInfo, details: &CommitDetails) -> Vec<DetailLine>
     lines
 }
 
-fn details_pane(mut ui: Ui<'_>, lines: &[DetailLine], scroll: &mut ScrollState) {
+fn details_pane(mut ui: Ui<'_>, lines: &[DetailLine], scroll: &mut ListState) {
     ui.insert(Block::new().background(colors::DETAILS));
-    ui.build(
-        UniformList::new(scroll, lines.iter())
-            .item_extent(1)
-            .scrollbar_thickness(1)
-            .minimum_thumb_extent(1)
-            .clip(BoundsClip)
-            .build_scrollbar(
-                |ui: Ui<'_>, line: &DetailLine| {
-                    let mut row =
-                        ui.layout(flex::row().gap(1).padding(Sides::new().left(2).right(1)));
-                    match line {
-                        DetailLine::Field(name, value) => {
-                            row.child()
-                                .item(flex::item().width(Sizing::fixed(8)))
-                                .insert(Text::new(*name).color(colors::TEXT_MUTED));
-                            row.child()
-                                .item(flex::item().width(Sizing::grow()))
-                                .insert(Text::new(value).color(colors::TEXT).options(ellipsis()));
-                        }
-                        DetailLine::Text(text) => {
-                            row.child()
-                                .item(flex::item().width(Sizing::grow()))
-                                .insert(Text::new(text).color(colors::TEXT).options(ellipsis()));
-                        }
-                        DetailLine::Blank => row.child().insert(()),
-                        DetailLine::File {
-                            badge,
-                            color,
-                            path,
-                            stats,
-                        } => {
-                            row.child().insert(Text::new(*badge).color(*color));
-                            row.child()
-                                .item(flex::item().width(Sizing::grow()))
-                                .insert(Text::new(path).color(colors::TEXT).options(ellipsis()));
-                            if let Some(stats) = stats {
-                                row.child()
-                                    .insert(Text::new(stats).color(colors::TEXT_MUTED));
-                            }
-                        }
-                    }
-                },
-                scroll_track,
-                scroll_thumb,
-            ),
-    );
+    let mut rows = ScrollList::new(scroll)
+        .count(lines.len())
+        .minimum_thumb_extent(1)
+        .begin(ui.clip(0));
+    while let Some((index, ui)) = rows.next() {
+        let mut row = ui
+            .layout(flex::row().gap(1))
+            .pad(Sides::new().left(2).right(1));
+        match &lines[index] {
+            DetailLine::Field(name, value) => {
+                row.child()
+                    .item(flex::item().width(8))
+                    .insert(Text::new(*name).color(colors::TEXT_MUTED));
+                row.child()
+                    .item(flex::item().width(Sizing::grow()))
+                    .insert(Text::new(value).color(colors::TEXT).options(ellipsis()));
+            }
+            DetailLine::Text(text) => {
+                row.child()
+                    .item(flex::item().width(Sizing::grow()))
+                    .insert(Text::new(text).color(colors::TEXT).options(ellipsis()));
+            }
+            DetailLine::Blank => row.child().item(flex::item().height(1)).insert(()),
+            DetailLine::File {
+                badge,
+                color,
+                path,
+                stats,
+            } => {
+                row.child().insert(Text::new(*badge).color(*color));
+                row.child()
+                    .item(flex::item().width(Sizing::grow()))
+                    .insert(Text::new(path).color(colors::TEXT).options(ellipsis()));
+                if let Some(stats) = stats {
+                    row.child()
+                        .insert(Text::new(stats).color(colors::TEXT_MUTED));
+                }
+            }
+        }
+    }
+    rows.scrollbar(scroll_track, scroll_thumb);
 }

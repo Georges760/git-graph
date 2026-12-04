@@ -19,15 +19,18 @@ serde_json = "1"
 sha1 = "0.10"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
 
-# UI: blit is not on crates.io; every crate is pinned to the same commit.
-# blit-desktop needs `.cargo/config.toml` to build on stable (see the comment there).
-blit = { git = "https://github.com/nicoburniske/blit", rev = "d607d7ec8f7cd2fe2785a7837a32f7495844d34c" }
-blit-cpu = { git = "https://github.com/nicoburniske/blit", rev = "d607d7ec8f7cd2fe2785a7837a32f7495844d34c" }
-blit-desktop = { git = "https://github.com/nicoburniske/blit", rev = "d607d7ec8f7cd2fe2785a7837a32f7495844d34c", features = ["cpu"] }
-blit-gui = { git = "https://github.com/nicoburniske/blit", rev = "d607d7ec8f7cd2fe2785a7837a32f7495844d34c" }
-blit-gui-widgets = { git = "https://github.com/nicoburniske/blit", rev = "d607d7ec8f7cd2fe2785a7837a32f7495844d34c" }
-blit-text-parley = { git = "https://github.com/nicoburniske/blit", rev = "d607d7ec8f7cd2fe2785a7837a32f7495844d34c" }
-blit-tui = { git = "https://github.com/nicoburniske/blit", rev = "d607d7ec8f7cd2fe2785a7837a32f7495844d34c" }
+# UI (blit). `blit-ui` is the core and exposes its library as `blit`.
+blit-ui = "0.1"
+blit-cpu = "0.1"
+blit-desktop = { version = "0.1", features = ["cpu"] }
+blit-gui = "0.1"
+blit-gui-widget = "0.1"
+# only named in the offscreen screenshot backend's trait signatures
+blit-profile = "0.1"
+# fonts are embedded, so no system font lookup
+blit-text-parley = { version = "0.1", default-features = false }
+blit-tui = "0.1"
+blit-widget = "0.1"
 # Hack and Ubuntu Light, embedded so text needs no system font lookup
 epaint_default_fonts = "0.31"
 # only named in the offscreen screenshot backend's trait signatures

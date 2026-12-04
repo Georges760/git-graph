@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use blit::{Atom, AtomCx, Constraints, PhysicalRect, Size};
+use blit::{PaintCx, PhysicalRect};
 use blit_tui::{
     TuiContext,
     cell::{Cell, CellStyle},
@@ -149,13 +149,14 @@ pub struct RowGraph {
     pub head: bool,
 }
 
-impl Atom<TuiContext> for RowGraph {
-    fn measure(&self, _: &mut AtomCx<'_, TuiContext>, constraints: Constraints<i32>) -> Size<i32> {
-        constraints.constrain(Size::new(graph_width(&self.graph), 1))
+impl RowGraph {
+    /// the paint callback for the row's graph cells
+    pub fn into_paint(self) -> impl Fn(&mut PaintCx<'_, TuiContext>, PhysicalRect) + 'static {
+        move |cx, area| self.paint(cx.context_mut(), area)
     }
 
-    fn paint(&self, cx: &mut AtomCx<'_, TuiContext>, area: PhysicalRect) {
-        let mut buffer = cx.context_mut().cells(area);
+    fn paint(&self, context: &mut TuiContext, area: PhysicalRect) {
+        let mut buffer = context.renderer.cells(area);
         for (x, cell) in row_cells(&self.graph, self.row, self.head)
             .into_iter()
             .enumerate()

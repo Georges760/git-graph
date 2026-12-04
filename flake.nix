@@ -31,14 +31,7 @@
 
           src = ./.;
 
-          cargoLock = {
-            lockFile = ./Cargo.lock;
-            # blit is a git dependency
-            allowBuiltinFetchGit = true;
-          };
-
-          # same as .cargo/config.toml: blit-executor uses a lint-only nightly feature
-          env.RUSTC_BOOTSTRAP = "blit_executor";
+          cargoLock.lockFile = ./Cargo.lock;
 
           nativeBuildInputs = with pkgs; [
             pkg-config

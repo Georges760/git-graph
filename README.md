@@ -48,8 +48,6 @@ cargo build --release
 
 The window needs a Wayland session, and loads `libwayland-client` and `libxkbcommon` at runtime. blit does not support X11 yet.
 
-blit's desktop runner depends on `blit-executor`, which enables a nightly-only lint feature. `.cargo/config.toml` sets `RUSTC_BOOTSTRAP=blit_executor` so that this one crate builds on a stable toolchain.
-
 ## Usage
 
 ```bash
@@ -109,7 +107,7 @@ Screenshots only use avatars already in the cache, and never access the network.
 2. **`graph.rs`** — Computes the graph layout: a column and color for each commit, and the line segments between adjacent rows
 3. **`model.rs`** — UI-independent state shared by both frontends: branch filter, expanded commit, details cache
 4. **`avatar.rs`** — Resolves GitHub author avatars on a background thread, with an on-disk cache
-5. **`gui/`** — Desktop frontend on blit's CPU renderer: commit list, graph meshes, inline details, offscreen screenshots
+5. **`gui/`** — Desktop frontend on blit's CPU renderer: commit list, graph drawn as antialiased paths, inline details, offscreen screenshots
 6. **`tui/`** — Terminal frontend: commit list, graph as box-drawing cells, details pane, branch picker
 
 ## License

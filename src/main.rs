@@ -168,16 +168,13 @@ fn main() -> ExitCode {
             columns,
             rows,
             keys,
-        } => match tui::snapshot(Model::new(data, workdir), repo_name, columns, rows, &keys) {
-            Ok(screen) => {
-                print!("{screen}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("Failed to render snapshot: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        } => {
+            print!(
+                "{}",
+                tui::snapshot(Model::new(data, workdir), repo_name, columns, rows, &keys)
+            );
+            ExitCode::SUCCESS
+        }
         Mode::Gui => match gui::run(
             Model::new(data, workdir),
             format!("Git Graph - {repo_name}"),

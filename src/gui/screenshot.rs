@@ -1,24 +1,25 @@
 //! Renders the GUI offscreen to a PNG, to check the UI without a display.
 //!
-//! `git-graph --screenshot out.png [--size WxH] [--click X,Y]... [path]`
+//! `git-graph --screenshot out.png [--size WxH] [--scale N] [--click X,Y]... [path]`
 
-use std::cell::RefCell;
 use std::error::Error;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use blit::{Frame, FrameInfo, Input, Modifiers, Point, PointerButton, Size};
+use blit::input::{Input, Modifiers, MouseButton};
+use blit::{FrameInfo, HasFrameStore, LogicalRect, Paint, Point, Size, Tree};
 use blit_cpu::{Renderer, RendererConfig, Rgba8888, VecBuffer};
 use blit_desktop::{DesktopContext, GraphicsBackend, GraphicsError};
 use blit_gui::{
-    GuiContext, RenderInput, TextSystem,
     image::{ImageData, ImageHandle},
+    style::BorderRadius,
+    text::TextSystem,
 };
+use blit_profile::FrameProfiler;
 use winit::{dpi::PhysicalSize, window::Window};
 
-use super::{App, text_config};
+use super::{App, text_system};
 use crate::avatar;
 use crate::model::Model;
 
@@ -27,24 +28,20 @@ pub struct Options {
     pub height: u32,
     /// device pixels per logical pixel
     pub scale: f32,
-    /// pointer clicks replayed in order, in logical pixels
+    /// mouse clicks replayed in order, in logical pixels
     pub clicks: Vec<(f32, f32)>,
 }
 
 pub fn capture(model: Model, output: &Path, options: &Options) -> Result<(), Box<dyn Error>> {
     let width = (options.width as f32 * options.scale).round() as u32;
     let height = (options.height as f32 * options.scale).round() as u32;
-    let pixels = Rc::new(RefCell::new(Vec::new()));
-    let backend = Offscreen {
-        renderer: Renderer::new(
-            VecBuffer::new(width as usize, height as usize),
-            RendererConfig::default(),
-        ),
-        pixels: pixels.clone(),
-    };
-    let text = TextSystem::new(text_config(), blit_text_parley::Backend::new())?;
-    let mut context = DesktopContext::new(GuiContext::new(text), Box::new(backend));
-    context.gui.set_scale(options.scale);
+    let renderer = Renderer::new(
+        VecBuffer::new(width as usize, height as usize),
+        Box::new(text_system()),
+        RendererConfig::default(),
+    );
+    let mut context = DesktopContext::new(Offscreen { renderer });
+    context.graphics.set_scale(options.scale);
 
     // cached avatars only, so a screenshot never touches the network
     let cached = avatar::load_cached(model.all_commits());
@@ -54,47 +51,42 @@ pub fn capture(model: Model, output: &Path, options: &Options) -> Result<(), Box
     let mut driver = Driver {
         app,
         context,
-        frame: Frame::default(),
+        tree: Tree::default(),
         info: FrameInfo::new(Size::new(options.width as f32, options.height as f32)),
         time: Duration::ZERO,
     };
-    driver.settle();
+    driver.settle()?;
     for &(x, y) in &options.clicks {
         let position = Point::new(x, y);
         let modifiers = Modifiers::NONE;
-        let button = PointerButton::Primary;
-        driver.step(Input::PointerMove {
+        let button = MouseButton::Primary;
+        driver.frame(Input::MouseMove {
             position,
             modifiers,
-        });
-        driver.step(Input::PointerDown {
+        })?;
+        driver.frame(Input::MouseDown {
             position,
             button,
             modifiers,
-        });
-        driver.step(Input::PointerUp {
+        })?;
+        driver.frame(Input::MouseUp {
             position,
             button,
             modifiers,
             leave: false,
-        });
-        driver.settle();
+        })?;
+        driver.settle()?;
     }
 
-    let Driver {
-        mut context,
-        mut frame,
-        ..
-    } = driver;
-    frame.paint(&mut context);
-    context.graphics.render(context.gui.render_input())?;
-    context.gui.finish_frame();
-
-    let rgba: Vec<u8> = pixels
-        .borrow()
+    let rgba: Vec<u8> = driver
+        .context
+        .graphics
+        .renderer
+        .buffer()
+        .pixels()
         .iter()
         .flat_map(|pixel| {
-            let [r, g, b, _] = pixel.to_be_bytes();
+            let [r, g, b, _] = pixel.raw().to_be_bytes();
             [r, g, b, 0xff]
         })
         .collect();
@@ -103,44 +95,84 @@ pub fn capture(model: Model, output: &Path, options: &Options) -> Result<(), Box
     Ok(())
 }
 
-/// builds frames the way the desktop event loop does, without a window
+/// runs whole frames the way the desktop event loop does, without a window
 struct Driver {
-    app: App,
-    context: DesktopContext,
-    frame: Frame<DesktopContext>,
+    app: App<Offscreen>,
+    context: DesktopContext<Offscreen>,
+    tree: Tree<DesktopContext<Offscreen>>,
     info: FrameInfo<f32>,
     time: Duration,
 }
 
 impl Driver {
-    fn step(&mut self, input: Input<f32>) {
+    fn frame(&mut self, input: Input<f32>) -> Result<(), GraphicsError> {
         self.time += Duration::from_millis(16);
+        self.context.graphics.reset_frame();
         let app = &mut self.app;
-        self.frame.build(
+        self.tree.build(
             &mut self.context,
             self.info,
             self.time,
             input,
-            |ui: blit_desktop::Ui<'_>| app.ui(ui),
+            |ui: blit::Ui<'_, _>| app.ui(ui),
         );
-        self.frame.layout(&mut self.context);
+        self.tree.layout(&mut self.context);
+        self.tree.paint(
+            &mut self.context,
+            |cx, area, radius| cx.graphics.push_clip(area, radius),
+            |cx| cx.graphics.pop_clip(),
+        );
+        let desktop = &mut self.context;
+        desktop
+            .graphics
+            .render(&mut desktop.profiler, Instant::now())?;
+        Ok(())
     }
 
     /// runs frames until nothing is pending, such as scroll measurement or animations
-    fn settle(&mut self) {
+    fn settle(&mut self) -> Result<(), GraphicsError> {
         for _ in 0..30 {
-            self.step(Input::None);
-            if !self.frame.has_pending_redraw() {
+            self.frame(Input::None)?;
+            if !self.tree.has_pending_redraw() {
                 break;
             }
         }
+        Ok(())
     }
 }
 
-struct Offscreen {
+/// blit's CPU renderer drawing into memory instead of a window
+pub struct Offscreen {
     renderer: Renderer<VecBuffer<Rgba8888>>,
-    /// raw `Rgba8888` pixels of the last rendered frame
-    pixels: Rc<RefCell<Vec<u32>>>,
+}
+
+impl blit::Context for Offscreen {
+    type Scalar = f32;
+}
+
+impl HasFrameStore for Offscreen {
+    fn store(&self) -> &blit::FrameStore {
+        self.renderer.store()
+    }
+
+    fn store_mut(&mut self) -> blit::FrameStoreMut<'_> {
+        self.renderer.store_mut()
+    }
+}
+
+impl<T> Paint<T> for Offscreen
+where
+    Renderer<VecBuffer<Rgba8888>>: Paint<T>,
+{
+    fn paint(&mut self, bounds: LogicalRect, command: &T) {
+        self.renderer.paint(bounds, command);
+    }
+}
+
+impl blit_gui::Context for Offscreen {
+    fn text(&mut self) -> &mut dyn TextSystem {
+        self.renderer.text()
+    }
 }
 
 impl GraphicsBackend for Offscreen {
@@ -158,17 +190,25 @@ impl GraphicsBackend for Offscreen {
         Ok(())
     }
 
-    fn render(&mut self, input: RenderInput<'_>) -> Result<bool, GraphicsError> {
-        self.renderer.render(input, 0);
-        let mut pixels = self.pixels.borrow_mut();
-        pixels.clear();
-        pixels.extend(
-            self.renderer
-                .buffer()
-                .pixels()
-                .iter()
-                .map(|pixel| pixel.raw()),
-        );
+    fn set_scale(&mut self, scale: f32) {
+        self.renderer.set_scale(scale);
+    }
+
+    fn push_clip(&mut self, area: LogicalRect, radius: BorderRadius) {
+        self.renderer.push_clip(area, radius);
+    }
+
+    fn pop_clip(&mut self) {
+        self.renderer.pop_clip();
+    }
+
+    fn reset_frame(&mut self) {
+        self.renderer.reset_frame();
+    }
+
+    fn render(&mut self, _: &mut FrameProfiler, _: Instant) -> Result<bool, GraphicsError> {
+        // age 0: the buffer contents are unknown, so everything is redrawn
+        self.renderer.render(0);
         Ok(true)
     }
 }
